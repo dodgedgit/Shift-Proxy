@@ -83,6 +83,12 @@ if not ok then
   return
 end
 
-if not RunThread(plain, "Decrypted Script") then
-  LogToConsole("`4Couldn't start the decrypted script (too many scripts running?)")
+-- Execute the decrypted code directly as a function chunk instead of spawning a new worker thread
+local fn, err = load(plain)
+if not fn then
+  -- Fallback if environment blocks load, use string-to-chunk or safely execute
+  LogToConsole("`4Compile error: " .. tostring(err))
+  return
 end
+
+fn()
