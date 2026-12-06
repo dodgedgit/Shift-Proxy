@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """
-Encrypts a Lua script with ChaCha20, for use with the matching loader.lua.
-Run with Termux's python3. Usage:
+Encrypts a Lua script with ChaCha20 and writes it as HEX TEXT.
 
-    python3 encrypt_script.py my_script.lua my_script.enc
+Usage:
+    python3 encrypt_script.py my_script.lua my_script.enc [key_hex] [nonce_hex]
 
-It prints a KEY and NONCE (hex) - copy both into loader.lua (KEY_HEX / NONCE_HEX),
-upload my_script.enc to GitHub, and use loader.lua's raw link as the one you run
-in-game. Keep the key/nonce; without them the .enc file cannot be restored.
+Prints KEY_HEX / NONCE_HEX. Put them in loader.lua, upload the .enc to GitHub.
+A magic header is prepended so the loader can verify decryption worked.
 """
 import sys, os, struct
+
+MAGIC = b"--SHIFT_OK\n"
 
 def rotl32(x, n):
     x &= 0xFFFFFFFF
@@ -45,9 +46,9 @@ def chacha20_xor(data, key32, nonce12, counter=1):
     pos, blk = 0, counter
     while pos < len(data):
         ks = chacha20_block(key32, blk, nonce12)
-        chunk = data[pos:pos+64]
+        chunk = data[pos:pos + 64]
         for i, b in enumerate(chunk):
-            out[pos+i] = b ^ ks[i]
+            out[pos + i] = b ^ ks[i]
         pos += 64
         blk += 1
     return bytes(out)
@@ -62,17 +63,27 @@ def main():
     assert len(key) == 32, "key must be 32 bytes (64 hex chars)"
     assert len(nonce) == 12, "nonce must be 12 bytes (24 hex chars)"
 
-    data = open(in_path, 'rb').read()
-    ct = chacha20_xor(data, key, nonce, counter=1)
-    open(out_path, 'wb').write(ct)
+    src = open(in_path, 'rb').read()
+    if b"\x00" in src:
+        print(f"WARNING: source contains {src.count(b'\x00')} NUL bytes - RunThread will reject it.")
+    if len(src) > 1024 * 1024 - len(MAGIC):
+        print("WARNING: source is over 1 MiB - RunThread will reject it.")
 
-    print(f"Encrypted {len(data)} bytes -> {out_path} ({len(ct)} bytes)")
+    data = MAGIC + src
+    ct = chacha20_xor(data, key, nonce, counter=1)
+
+    # Self-test: decrypt and compare before writing anything
+    assert chacha20_xor(ct, key, nonce, counter=1) == data, "round-trip failed"
+
+    with open(out_path, 'w') as f:
+        f.write(ct.hex())
+
+    print(f"Encrypted {len(src)} bytes -> {out_path} ({len(ct.hex())} hex chars)")
     print()
-    print("KEY_HEX   =", key.hex())
-    print("NONCE_HEX =", nonce.hex())
+    print('KEY_HEX   = "%s"' % key.hex())
+    print('NONCE_HEX = "%s"' % nonce.hex())
     print()
-    print("Put these two values into loader.lua, upload", out_path, "to GitHub,")
-    print("and set loader.lua's URL to that file's raw.githubusercontent.com link.")
+    print("Put these into loader.lua and upload", out_path, "to GitHub.")
 
 if __name__ == '__main__':
     main()
