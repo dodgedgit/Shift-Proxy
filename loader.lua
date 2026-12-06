@@ -2,6 +2,8 @@ local URL       = "https://raw.githubusercontent.com/dodgedgit/Shift-Proxy/main/
 local KEY_HEX   = "0298a28efa918e28dff36fa31f09e286a23c7cf0b84dfc268c61acdd5a341c6b"
 local NONCE_HEX = "e24ab1747de7eeba5d48e97c"
 
+local MAX_SOURCE_BYTES = 1024 * 1024 -- RunThread source text limit is 1 MiB
+
 local function rotl32(x, n)
   x = x & 0xFFFFFFFF
   return ((x << n) | (x >> (32 - n))) & 0xFFFFFFFF
@@ -34,6 +36,7 @@ local function block(key, counter, nonce)
 
   local w = {}
   for i = 1, 16 do w[i] = state[i] end
+
   for _ = 1, 10 do
     qr(w, 1, 5, 9, 13); qr(w, 2, 6, 10, 14); qr(w, 3, 7, 11, 15); qr(w, 4, 8, 12, 16)
     qr(w, 1, 6, 11, 16); qr(w, 2, 7, 12, 13); qr(w, 3, 8, 9, 14); qr(w, 4, 5, 10, 15)
@@ -47,48 +50,67 @@ end
 local function chacha20_xor(data, key, nonce, counter)
   counter = counter or 1
   local out, pos, n = {}, 1, #data
+
   while pos <= n do
     local ks = block(key, counter, nonce)
     local len_ = math.min(64, n - pos + 1)
     local chars = {}
+
     for i = 1, len_ do
       chars[i] = string.char(data:byte(pos + i - 1) ~ ks:byte(i))
     end
+
     out[#out + 1] = table.concat(chars)
     pos = pos + 64
     counter = counter + 1
   end
+
   return table.concat(out)
 end
 
 local function fromHex(h)
-  return (h:gsub("%x%x", function(cc) return string.char(tonumber(cc, 16)) end))
+  return (h:gsub("%x%x", function(cc)
+    return string.char(tonumber(cc, 16))
+  end))
 end
 
 local key, nonce = fromHex(KEY_HEX), fromHex(NONCE_HEX)
+
 if #key ~= 32 or #nonce ~= 12 then
   LogToConsole("`4KEY_HEX must be 64 hex chars and NONCE_HEX must be 24 hex chars")
   return
 end
 
 local r = MakeRequest(URL, "GET")
-if not r or r.status ~= 200 then
-  LogToConsole("`4Couldn't download the script: HTTP " .. tostring(r and r.status))
+
+if not r or r.error or r.status ~= 200 then
+  LogToConsole("`4Couldn't download the script: HTTP " .. tostring(r and r.status) ..
+    " / " .. tostring(r and r.errorMessage or r and r.error or "no response"))
+  return
+end
+
+if not r.content or #r.content == 0 then
+  LogToConsole("`4Downloaded file is empty")
   return
 end
 
 local ok, plain = pcall(chacha20_xor, r.content, key, nonce, 1)
+
 if not ok then
   LogToConsole("`4Decryption error: " .. tostring(plain))
   return
 end
 
--- Execute the decrypted code directly as a function chunk instead of spawning a new worker thread
-local fn, err = load(plain)
-if not fn then
-  -- Fallback if environment blocks load, use string-to-chunk or safely execute
-  LogToConsole("`4Compile error: " .. tostring(err))
+if #plain > MAX_SOURCE_BYTES then
+  LogToConsole("`4Decrypted script is too large for RunThread: " ..
+    tostring(#plain) .. " bytes (max " .. tostring(MAX_SOURCE_BYTES) .. ")")
   return
 end
 
-fn()
+local queued, threadErr = RunThread(plain, "Decrypted Script")
+
+if not queued then
+  LogToConsole("`4RunThread failed: " .. tostring(threadErr or "queue full / active script limit reached"))
+  LogToConsole("`4Decrypted source size: " .. tostring(#plain) .. " bytes")
+  LogToConsole("`4Stop All scripts or restart the client, then run the loader once.")
+end
