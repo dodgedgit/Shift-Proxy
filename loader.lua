@@ -1,6 +1,7 @@
 local URL       = "https://raw.githubusercontent.com/dodgedgit/Shift-Proxy/main/ShiftProxy_CGT-1.enc"
-local KEY_HEX   = "0298a28efa918e28dff36fa31f09e286a23c7cf0b84dfc268c61acdd5a341c6b"
-local NONCE_HEX = "e24ab1747de7eeba5d48e97c"
+local KEY_HEX   = "211d6faabcac3f39c38b0d82016f81633008d7e7948482a6fb9387bc145dd50f"
+local NONCE_HEX = "4c0e9eb7f930c653ab794b7c"
+local MAGIC     = "--SHIFT_OK\n"
 
 local function rotl32(x, n)
   x = x & 0xFFFFFFFF
@@ -66,24 +67,71 @@ local function fromHex(h)
   return (h:gsub("%x%x", function(cc) return string.char(tonumber(cc, 16)) end))
 end
 
-local key, nonce = fromHex(KEY_HEX), fromHex(NONCE_HEX)
+local function preview(s)
+  local p = tostring(s):sub(1, 40):gsub("[^%g ]", "?")
+  return p
+end
 
+local key, nonce = fromHex(KEY_HEX), fromHex(NONCE_HEX)
+<<<<<<< Updated upstream
+=======
+if #key ~= 32 or #nonce ~= 12 then
+  LogToConsole("`4Bad KEY_HEX / NONCE_HEX length (need 64 and 24 hex chars).")
+  return
+end
+>>>>>>> Stashed changes
+
+-- Download
 local r = MakeRequest(URL, "GET")
 if not r or r.error or r.status ~= 200 then
   LogToConsole("`4Download failed: HTTP " .. tostring(r and r.status))
   return
 end
 
-local ok, plain = pcall(chacha20_xor, r.content, key, nonce, 1)
+-- The .enc file is hex text
+local hex = r.content:gsub("%s", "")
+if #hex == 0 or #hex % 2 ~= 0 or hex:find("%X") then
+  LogToConsole("`4Downloaded data is not valid hex. Preview: " .. preview(r.content))
+  return
+end
+
+-- Decrypt
+local ok, plain = pcall(chacha20_xor, fromHex(hex), key, nonce, 1)
 if not ok then
   LogToConsole("`4Decryption error: " .. tostring(plain))
   return
 end
 
+<<<<<<< Updated upstream
 -- Remove NUL bytes
 local cleaned, nul_count = plain:gsub("%z", "")
 if nul_count > 0 then
   LogToConsole("`3Loader: Removed " .. tostring(nul_count) .. " NUL bytes.")
+=======
+-- Verify magic header (proves key, nonce and download are all correct)
+if plain:sub(1, #MAGIC) ~= MAGIC then
+  LogToConsole("`4Bad decrypt (wrong key/nonce or stale file). First bytes: " .. preview(plain))
+  return
+end
+
+if #plain > 1048576 or plain:find("%z") then
+  LogToConsole("`4Decrypted script is over 1 MiB or contains NUL bytes.")
+  return
+end
+
+if plain:sub(#MAGIC + 1, #MAGIC + 4) == "\27Lua" then
+  LogToConsole("`4Decrypted file is Lua bytecode; RunThread needs plain text.")
+  return
+end
+
+LogToConsole("`2Loader: decrypted OK (" .. #plain .. " bytes).")
+
+local queued, threadErr = RunThread(plain, "ShiftProxy")
+if not queued then
+  LogToConsole("`4RunThread failed: " .. tostring(threadErr))
+else
+  LogToConsole("`2Loader: script queued to background thread.")
+>>>>>>> Stashed changes
 end
 
 -- Check if the file is compiled bytecode (which cannot be run by RunThread)
