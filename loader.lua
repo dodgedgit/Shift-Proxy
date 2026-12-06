@@ -2,8 +2,6 @@ local URL       = "https://raw.githubusercontent.com/dodgedgit/Shift-Proxy/main/
 local KEY_HEX   = "0298a28efa918e28dff36fa31f09e286a23c7cf0b84dfc268c61acdd5a341c6b"
 local NONCE_HEX = "e24ab1747de7eeba5d48e97c"
 
-local MAX_SOURCE_BYTES = 1024 * 1024 -- RunThread source text limit is 1 MiB
-
 local function rotl32(x, n)
   x = x & 0xFFFFFFFF
   return ((x << n) | (x >> (32 - n))) & 0xFFFFFFFF
@@ -50,86 +48,62 @@ end
 local function chacha20_xor(data, key, nonce, counter)
   counter = counter or 1
   local out, pos, n = {}, 1, #data
-
   while pos <= n do
     local ks = block(key, counter, nonce)
     local len_ = math.min(64, n - pos + 1)
     local chars = {}
-
     for i = 1, len_ do
       chars[i] = string.char(data:byte(pos + i - 1) ~ ks:byte(i))
     end
-
     out[#out + 1] = table.concat(chars)
     pos = pos + 64
     counter = counter + 1
   end
-
   return table.concat(out)
 end
 
 local function fromHex(h)
-  return (h:gsub("%x%x", function(cc)
-    return string.char(tonumber(cc, 16))
-  end))
+  return (h:gsub("%x%x", function(cc) return string.char(tonumber(cc, 16)) end))
 end
 
 local key, nonce = fromHex(KEY_HEX), fromHex(NONCE_HEX)
 
-if #key ~= 32 or #nonce ~= 12 then
-  LogToConsole("`4KEY_HEX must be 64 hex chars and NONCE_HEX must be 24 hex chars")
-  return
-end
-
 local r = MakeRequest(URL, "GET")
-
 if not r or r.error or r.status ~= 200 then
-  LogToConsole("`4Couldn't download the script: HTTP " .. tostring(r and r.status) ..
-    " / " .. tostring(r and r.errorMessage or r and r.error or "no response"))
-  return
-end
-
-if not r.content or #r.content == 0 then
-  LogToConsole("`4Downloaded file is empty")
+  LogToConsole("`4Download failed.")
   return
 end
 
 local ok, plain = pcall(chacha20_xor, r.content, key, nonce, 1)
-
 if not ok then
   LogToConsole("`4Decryption error: " .. tostring(plain))
   return
 end
 
--- Remove NUL bytes that RunThread rejects (capturing the count for diagnostics)
+-- Remove NUL bytes
 local cleaned, nul_count = plain:gsub("%z", "")
-
 if nul_count > 0 then
-  LogToConsole("`3Warning: Removed " .. tostring(nul_count) .. " NUL bytes from decrypted source.")
+  LogToConsole("`3Warning: Removed " .. tostring(nul_count) .. " NUL bytes.")
 end
 
-if #cleaned == 0 then
-  LogToConsole("`4Script was empty after NUL removal.")
-  return
-end
+-- WRAP THE SCRIPT WITH DIAGNOSTICS
+local wrapped = [[
+LogToConsole("`2[ShiftProxy] Thread started successfully.")
+local success, err = pcall(function()
+]] .. cleaned .. [[
 
--- Check if the decrypted output is compiled Lua bytecode instead of text
-if cleaned:sub(1, 4) == "\27Lua" then
-  LogToConsole("`4Error: The decrypted script is Lua bytecode (starts with \\27Lua).")
-  LogToConsole("`4RunThread only accepts source text, not compiled bytecode.")
-  return
+end)
+if not success then
+    LogToConsole("`4[ShiftProxy] RUNTIME ERROR: " .. tostring(err))
+else
+    LogToConsole("`2[ShiftProxy] Script finished executing normally.")
 end
+]]
 
-if #cleaned > MAX_SOURCE_BYTES then
-  LogToConsole("`4Cleaned script is too large for RunThread: " ..
-    tostring(#cleaned) .. " bytes (max " .. tostring(MAX_SOURCE_BYTES) .. ")")
-  return
-end
-
-local queued, threadErr = RunThread(cleaned, "Decrypted Script")
+local queued, threadErr = RunThread(wrapped, "Decrypted Script")
 
 if not queued then
   LogToConsole("`4RunThread failed: " .. tostring(threadErr))
-  LogToConsole("`4Cleaned size: " .. tostring(#cleaned) .. " bytes (original: " .. tostring(#plain) .. ")")
-  LogToConsole("`4Stop All scripts or restart the client, then run the loader once.")
+else
+  LogToConsole("`2Loader: Script queued. Wait a moment...")
 end
