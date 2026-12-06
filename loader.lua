@@ -70,7 +70,7 @@ local key, nonce = fromHex(KEY_HEX), fromHex(NONCE_HEX)
 
 local r = MakeRequest(URL, "GET")
 if not r or r.error or r.status ~= 200 then
-  LogToConsole("`4Download failed.")
+  LogToConsole("`4Download failed: HTTP " .. tostring(r and r.status))
   return
 end
 
@@ -83,27 +83,26 @@ end
 -- Remove NUL bytes
 local cleaned, nul_count = plain:gsub("%z", "")
 if nul_count > 0 then
-  LogToConsole("`3Warning: Removed " .. tostring(nul_count) .. " NUL bytes.")
+  LogToConsole("`3Loader: Removed " .. tostring(nul_count) .. " NUL bytes.")
 end
 
--- WRAP THE SCRIPT WITH DIAGNOSTICS
-local wrapped = [[
-LogToConsole("`2[ShiftProxy] Thread started successfully.")
-local success, err = pcall(function()
-]] .. cleaned .. [[
-
-end)
-if not success then
-    LogToConsole("`4[ShiftProxy] RUNTIME ERROR: " .. tostring(err))
-else
-    LogToConsole("`2[ShiftProxy] Script finished executing normally.")
+-- Check if the file is compiled bytecode (which cannot be run by RunThread)
+if cleaned:sub(1, 4) == "\27Lua" then
+  LogToConsole("`4Error: The decrypted file is Lua bytecode (\\27Lua). RunThread only runs plain text.")
+  return
 end
-]]
 
-local queued, threadErr = RunThread(wrapped, "Decrypted Script")
+-- Inject diagnostics to see if the script actually starts
+local diagnostic_start = 'LogToConsole("`2[ShiftProxy] Thread successfully started and is executing.")\n'
+local diagnostic_end = '\nLogToConsole("`2[ShiftProxy] Script reached the end of the file.")\n'
+
+-- Combine them safely
+local final_source = diagnostic_start .. cleaned .. diagnostic_end
+
+local queued, threadErr = RunThread(final_source, "Decrypted Script")
 
 if not queued then
   LogToConsole("`4RunThread failed: " .. tostring(threadErr))
 else
-  LogToConsole("`2Loader: Script queued. Wait a moment...")
+  LogToConsole("`2Loader: Script queued to background thread.")
 end
