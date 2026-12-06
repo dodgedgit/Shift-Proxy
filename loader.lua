@@ -1,6 +1,6 @@
 local URL       = "https://raw.githubusercontent.com/dodgedgit/Shift-Proxy/main/ShiftProxy_CGT-1.enc"
-local KEY_HEX   = "211d6faabcac3f39c38b0d82016f81633008d7e7948482a6fb9387bc145dd50f"
-local NONCE_HEX = "4c0e9eb7f930c653ab794b7c"
+local KEY_HEX   = "86c12f9947b09872780e79c7ab136c54953769a80bcb2dc2098bebd39859af13"
+local NONCE_HEX = "406582f64a33aabdabff0c2b"
 local MAGIC     = "--SHIFT_OK\n"
 
 local function rotl32(x, n)
@@ -73,13 +73,10 @@ local function preview(s)
 end
 
 local key, nonce = fromHex(KEY_HEX), fromHex(NONCE_HEX)
-<<<<<<< Updated upstream
-=======
 if #key ~= 32 or #nonce ~= 12 then
   LogToConsole("`4Bad KEY_HEX / NONCE_HEX length (need 64 and 24 hex chars).")
   return
 end
->>>>>>> Stashed changes
 
 -- Download
 local r = MakeRequest(URL, "GET")
@@ -102,12 +99,6 @@ if not ok then
   return
 end
 
-<<<<<<< Updated upstream
--- Remove NUL bytes
-local cleaned, nul_count = plain:gsub("%z", "")
-if nul_count > 0 then
-  LogToConsole("`3Loader: Removed " .. tostring(nul_count) .. " NUL bytes.")
-=======
 -- Verify magic header (proves key, nonce and download are all correct)
 if plain:sub(1, #MAGIC) ~= MAGIC then
   LogToConsole("`4Bad decrypt (wrong key/nonce or stale file). First bytes: " .. preview(plain))
@@ -131,26 +122,4 @@ if not queued then
   LogToConsole("`4RunThread failed: " .. tostring(threadErr))
 else
   LogToConsole("`2Loader: script queued to background thread.")
->>>>>>> Stashed changes
-end
-
--- Check if the file is compiled bytecode (which cannot be run by RunThread)
-if cleaned:sub(1, 4) == "\27Lua" then
-  LogToConsole("`4Error: The decrypted file is Lua bytecode (\\27Lua). RunThread only runs plain text.")
-  return
-end
-
--- Inject diagnostics to see if the script actually starts
-local diagnostic_start = 'LogToConsole("`2[ShiftProxy] Thread successfully started and is executing.")\n'
-local diagnostic_end = '\nLogToConsole("`2[ShiftProxy] Script reached the end of the file.")\n'
-
--- Combine them safely
-local final_source = diagnostic_start .. cleaned .. diagnostic_end
-
-local queued, threadErr = RunThread(final_source, "Decrypted Script")
-
-if not queued then
-  LogToConsole("`4RunThread failed: " .. tostring(threadErr))
-else
-  LogToConsole("`2Loader: Script queued to background thread.")
 end
