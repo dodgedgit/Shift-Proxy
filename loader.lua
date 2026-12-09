@@ -1,4 +1,4 @@
-local URL       = "https://raw.githubusercontent.com/dodgedgit/Shift-Proxy/main/ShiftProxy_CGT-1.enc"
+local URL       = "https://raw.githubusercontent.com/dodgedgit/Shift-Proxy/main/ShiftProxy.enc"
 local KEY_HEX   = "86c12f9947b09872780e79c7ab136c54953769a80bcb2dc2098bebd39859af13"
 local NONCE_HEX = "406582f64a33aabdabff0c2b"
 local MAGIC     = "--SHIFT_OK\n"
