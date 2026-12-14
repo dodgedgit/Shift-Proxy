@@ -1,4 +1,3 @@
-
 --[[ Shift Proxy, BTK / BJ only (CGT Lua API). Commands: /menu, /btkhelp, /unload ]]
 local SHIFT = {
     name         = "Shift Proxy",
@@ -2086,13 +2085,12 @@ end
 
 
 -- UID Blacklist & GitHub Sync (`dodgedgit/blacklist`):
--- Static UIDs are permanent in this table; GitHub UIDs sync from `dodgedgit/blacklist/blacklist.json`;
--- /btkban entries stay active until the script is reloaded or removed with /btkunban.
+-- Reads `blacklist.json` publicly with NO token in the client script (keep `dodgedgit/blacklist` Public).
+-- Only the server-side Discord bot holds the write token.
 local BL = {
     repo    = "dodgedgit/blacklist",
     path    = "blacklist.json",
     branch  = "main",
-    token   = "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",
     static  = { [935317] = "Existing blocked UID" },
     remote  = {},
     runtime = {},
@@ -2212,9 +2210,6 @@ function BL.sync(manual)
         ["Accept"] = "application/vnd.github.raw+json",
         ["User-Agent"] = "ShiftProxy-BTK",
     }
-    if BL.token and BL.token ~= "" then
-        headers["Authorization"] = "Bearer " .. BL.token
-    end
     local ok, resp = pcall(MakeRequest, url, "GET", headers, "", 8000)
     BL.syncing = false
     if not ok or type(resp) ~= "table" then
@@ -2374,7 +2369,7 @@ while not S.unloaded do
     pcall(showXYTick)
     pcall(updateUI)
     if now >= (S.nextBanScan or 0) then S.nextBanScan = now + 2000; pcall(banScan) end
-    if now >= (S.nextBlacklistSync or 0) then S.nextBlacklistSync = now + 30000; pcall(BL.sync, false) end
+    if now >= (S.nextBlacklistSync or 0) then S.nextBlacklistSync = now + 65000; pcall(BL.sync, false) end
 end
 
 S.btk.ch.active = false
