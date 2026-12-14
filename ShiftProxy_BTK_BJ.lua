@@ -1895,195 +1895,6 @@ registerCommand("btkhelp", "/btkhelp", "Show the command list.", function()
     pcall(Client.ShowDialog, table.concat(lines, "\n"))
 end)
 
--- IMGUI PANEL (CGT UI). /imgui shows or hides it.
-local WIN = "shift_btk_win"
-local ui = { handlers = {}, live = {}, seq = 0, shown = true, last = 0 }
-local function ctl(kind, props, onEvent)
-    ui.seq = ui.seq + 1
-    local id = "btk_c" .. ui.seq
-    props.parent = WIN
-    UI.Create(kind, id, props)
-    if onEvent then ui.handlers[id] = onEvent end
-    return id
-end
-local function button(text, cmd)
-    ctl("button", { text = text, width = 260 }, function(event)
-        if event == "click" then queueJob(0, function() commands[cmd]("") end) end
-    end)
-end
-local function input(text, key)
-    ctl("input", { text = text, value = tostring(cfg[key]) }, function(event, value)
-        if event == "change" and trim(tostring(value)) ~= "" then Config.set(key, trim(tostring(value))) end
-    end)
-end
-local function live(fn) ui.live[ctl("text", { text = fn() })] = fn end
-
-local function buildUI()
-    UI.Window(WIN, { title = "SHIFT  |  BTK / BJ", x = 20, y = 70, width = 440, height = 460 })
-    ctl("combo", { text = "Mode", items = "BTK|BJ", value = cfg.BTKMode }, function(event, value)
-        if event == "change" then
-            if S.btk.auto.on or S.btk.busy then say("`4Stop the auto host before switching mode.")
-            else Config.set("BTKMode", math.floor(tonumber(value) or 1)) end
-        end
-    end)
-    live(function() return "World: " .. (BK.rawWorld() or "?") .. (BK.rawWorld() == "BTK11" and ("  Room " .. S.btk.room .. " (auto-detected from where you stand)") or "  `4(locked out)") end)
-    ctl("input", { text = "Jump to room #", value = tostring(S.btk.room) }, function(event, value)
-        if event == "change" then BK.setRoom(value) end
-    end)
-    live(function() return "Auto host: " .. (S.btk.auto.on and ("RUNNING (" .. S.btk.auto.phase .. ")") or "off") end)
-    live(function()
-        local a, b = S.btk.auto, S.btk.seats
-        local function seat(i)
-            return (b[i] and b[i].name or "empty") .. (a.score and (" " .. a.score[i]) or "")
-        end
-        return "P1: " .. seat(1) .. "   P2: " .. seat(2)
-    end)
-    live(function() return "Prize: " .. BK.fmt(S.btk.prize or 0) .. "   Winner: " .. tostring(S.btk.winner or "-") end)
-    button("Start / stop AUTO HOST (no pulling)", "btkauto")
-    button("Start / stop FULL AUTO HOST (pulls players)", "btkautofull")
-    button("Free both seats", "btkkick")
-    ctl("separator", {})
-    button("Set P1 pull spot (my tile)", "btkspot1")
-    button("Set P2 pull spot (my tile)", "btkspot2")
-    live(function()
-        return BK.setupText() .. "\nPull P1: (" .. cfg.BTKSpot1X .. "," .. cfg.BTKSpot1Y .. ")  P2: (" .. cfg.BTKSpot2X .. "," .. cfg.BTKSpot2Y .. ")"
-    end)
-    ctl("separator", {})
-    button("Take bets", "btkbet")
-    button("Chandeliers on / off", "btkchand")
-    button("Check gems", "btkgems")
-    button("Drop prize", "btkdrop")
-    button("Reset round", "btkreset")
-    ctl("separator", {})
-    live(function() return "Wrench Pull: " .. (cfg.WrenchMode == 1 and "ON" or "off") .. "   Body Wrench: " .. (cfg.BodyWrench and "ON" or "off") end)
-    button("Toggle Wrench Pull", "wrp")
-    button("Toggle Body Wrench", "bw")
-    live(function() return "Auto CV: " .. (cfg.AutoCV and "ON" or "off") end)
-    button("Toggle Auto CV", "autocv")
-    live(function() return "Gem Pop: " .. (cfg.GemPop and "ON" or "off") end)
-    button("Toggle Gem Pop", "gempop")
-    button("Convert locks now", "cv")
-    ctl("separator", {})
-    live(function() return "Blacklisted UIDs: " .. BL.count() .. (BL.lastSync and ("  (synced " .. BL.lastSync .. ")") or "") end)
-    button("Sync Blacklist (GitHub)", "btksync")
-    ctl("separator", {})
-    input("Join word", "BTKJoinWord")
-    input("Seconds to say stop/go", "BTKStopWait")
-    input("Tax %", "BTKTaxPct")
-    input("Tax share %", "BTKTaxShare")
-    input("Break timeout (s)", "BTKAutoTimeout")
-    input("Telephone number", "BTKPhone")
-end
-
-local function updateUI()
-    local now = Script.GetTime()
-    if not ui.shown or now - ui.last < 500 then return end
-    ui.last = now
-    for id, fn in pairs(ui.live) do
-        local good, text = pcall(fn)
-        if good then UI.Set(id, { text = text }) end
-    end
-end
-
-local function onUI(id, event, value)
-    if id == WIN and event == "close" then ui.shown = false; return end
-    local handler = ui.handlers[id]
-    if handler then
-        local good, err = pcall(handler, event, value)
-        if not good then addLog("Errors", "UI: " .. tostring(err)) end
-    end
-end
-
-registerCommand("imgui", "/imgui", "Show or hide the panel.", function()
-    ui.shown = not ui.shown
-    UI.Set(WIN, { visible = ui.shown })
-end)
-
--- HOOKS
--- Wrench Pull: tap a player with the Wrench selected (/wrp on) to pull them, the same popup click as a
--- manual Pull button. /bw lets a touch on their BODY count too, not just the wrench-tool tap.
-local WR = { DEDUPE = 600, ITEM = 32, REACH_SQ = 1280, seen = { packet = {}, body = {} } }
-function WR.seenRecently(source, netid)
-    local t = WR.seen[source][netid]
-    return t ~= nil and (Script.GetTime() - t) < WR.DEDUPE
-end
-function WR.handle(netid, source)
-    netid = tonumber(netid)
-    if not netid or cfg.WrenchMode == 0 then return false end
-    local me = localPlayer()
-    if me and tonumber(me.netid) == netid then return false end      -- never act on yourself
-    sendDialogReturn("dialog_name|popup\nnetID|" .. netid .. "|\nbuttonClicked|pull")
-    WR.seen[source][netid] = Script.GetTime()
-    return true
-end
-function WR.selected()
-    local ok, info = pcall(GetPlayerInfo)
-    return ok and type(info) == "table" and type(info.backpack) == "table" and tonumber(info.backpack.selected) == WR.ITEM
-end
-function WR.target(x, y)                                              -- nearest other player within reach, or nil
-    if not x or not y then return nil end
-    local me = localPlayer()
-    local myId = me and tonumber(me.netid)
-    if not myId then return nil end
-    local ok, list = pcall(Client.GetPlayers)
-    if not ok or type(list) ~= "table" then return nil end
-    local best, bestD = nil, nil
-    for _, pl in ipairs(list) do
-        local id = type(pl) == "table" and tonumber(pl.netid) or nil
-        local pp = type(pl) == "table" and pl.pos or nil
-        local px, py = type(pp) == "table" and tonumber(pp.x), type(pp) == "table" and tonumber(pp.y)
-        if id and px and py and id ~= myId then
-            local d = (px - x) ^ 2 + (py - y) ^ 2
-            if d <= WR.REACH_SQ and (not bestD or d < bestD) then best, bestD = id, d end
-        end
-    end
-    return best
-end
-function WR.body(x, y)
-    if cfg.WrenchMode == 0 or not cfg.BodyWrench or not WR.selected() then return false end
-    local netid = WR.target(x, y)
-    if not netid then return false end
-    if WR.seenRecently("body", netid) or WR.seenRecently("packet", netid) then return true end
-    return WR.handle(netid, "body")
-end
-local okT, tTypes = pcall(function() return Input.GetTypes() end)
-WR.types = (okT and type(tTypes) == "table") and tTypes or nil
-function WR.onInput(kind, sx, sy)
-    if cfg.WrenchMode == 0 or not cfg.BodyWrench or not WR.types or kind ~= WR.types.PointerDown then return end
-    sx, sy = tonumber(sx), tonumber(sy)
-    if not sx or not sy then return end
-    local ok, wx, wy = pcall(Client.ScreenToWorld, sx, sy)
-    if ok and tonumber(wx) and tonumber(wy) then WR.body(tonumber(wx), tonumber(wy)) end
-end
-
-local function onSendPacket(kind, packet)
-    if type(packet) ~= "string" then return false end
-    local wnetid = packet:match("^action|wrench\n|netid|(%d+)$")
-    if wnetid then
-        if WR.seenRecently("body", tonumber(wnetid)) then return true end   -- Body Wrench already handled this tap
-        if WR.handle(wnetid, "packet") then return true end
-        return false
-    end
-    local name, args = packet:match("^action|input\n|text|/(%w+)%s*(.*)$")
-    local lname = name and name:lower()
-    -- BTK/BJ actions are panel-only, except blacklist management commands. Wrench Pull and Body Wrench keep theirs.
-    local allowedBtkCmds = { btkban = true, btkunban = true, btkbans = true, btkblacklist = true, btksync = true }
-    if lname and (lname:match("^btk") or lname:match("^bj")) and not allowedBtkCmds[lname] then return false end
-    local fn = lname and commands[lname]
-    if not fn then return false end
-    local ok, err = pcall(fn, trim(args))
-    if not ok then addLog("Errors", "/" .. name .. " failed: " .. tostring(err)) end
-    return true
-end
-
-local function onSendPacketRaw(packet)
-    if type(packet) == "table" and packet.type == 0 and tonumber(packet.x) and tonumber(packet.y) and (tonumber(packet.x) > 0 or tonumber(packet.y) > 0) then
-        S.lastPos = { x = math.floor(packet.x / 32), y = math.floor(packet.y / 32) }
-    end
-    return false
-end
-
-
 -- UID Blacklist & GitHub Sync (`dodgedgit/blacklist`):
 -- Reads `blacklist.json` publicly with NO token in the client script (keep `dodgedgit/blacklist` Public).
 -- Only the server-side Discord bot holds the write token.
@@ -2297,6 +2108,194 @@ registerCommand("btkblacklist", "/btkblacklist",            "List all active bla
 registerCommand("uidbans",      "/uidbans",                 "List all active blacklisted UIDs.", cmdListBans)
 registerCommand("btksync",      "/btksync",                 "Sync blacklist from GitHub now.", function() queueJob(0, function() BL.sync(true) end) end)
 registerCommand("uidsync",      "/uidsync",                 "Sync blacklist from GitHub now.", function() queueJob(0, function() BL.sync(true) end) end)
+
+-- IMGUI PANEL (CGT UI). /imgui shows or hides it.
+local WIN = "shift_btk_win"
+local ui = { handlers = {}, live = {}, seq = 0, shown = true, last = 0 }
+local function ctl(kind, props, onEvent)
+    ui.seq = ui.seq + 1
+    local id = "btk_c" .. ui.seq
+    props.parent = WIN
+    UI.Create(kind, id, props)
+    if onEvent then ui.handlers[id] = onEvent end
+    return id
+end
+local function button(text, cmd)
+    ctl("button", { text = text, width = 260 }, function(event)
+        if event == "click" then queueJob(0, function() commands[cmd]("") end) end
+    end)
+end
+local function input(text, key)
+    ctl("input", { text = text, value = tostring(cfg[key]) }, function(event, value)
+        if event == "change" and trim(tostring(value)) ~= "" then Config.set(key, trim(tostring(value))) end
+    end)
+end
+local function live(fn) ui.live[ctl("text", { text = fn() })] = fn end
+
+local function buildUI()
+    UI.Window(WIN, { title = "SHIFT  |  BTK / BJ", x = 20, y = 70, width = 440, height = 460 })
+    ctl("combo", { text = "Mode", items = "BTK|BJ", value = cfg.BTKMode }, function(event, value)
+        if event == "change" then
+            if S.btk.auto.on or S.btk.busy then say("`4Stop the auto host before switching mode.")
+            else Config.set("BTKMode", math.floor(tonumber(value) or 1)) end
+        end
+    end)
+    live(function() return "World: " .. (BK.rawWorld() or "?") .. (BK.rawWorld() == "BTK11" and ("  Room " .. S.btk.room .. " (auto-detected from where you stand)") or "  `4(locked out)") end)
+    ctl("input", { text = "Jump to room #", value = tostring(S.btk.room) }, function(event, value)
+        if event == "change" then BK.setRoom(value) end
+    end)
+    live(function() return "Auto host: " .. (S.btk.auto.on and ("RUNNING (" .. S.btk.auto.phase .. ")") or "off") end)
+    live(function()
+        local a, b = S.btk.auto, S.btk.seats
+        local function seat(i)
+            return (b[i] and b[i].name or "empty") .. (a.score and (" " .. a.score[i]) or "")
+        end
+        return "P1: " .. seat(1) .. "   P2: " .. seat(2)
+    end)
+    live(function() return "Prize: " .. BK.fmt(S.btk.prize or 0) .. "   Winner: " .. tostring(S.btk.winner or "-") end)
+    button("Start / stop AUTO HOST (no pulling)", "btkauto")
+    button("Start / stop FULL AUTO HOST (pulls players)", "btkautofull")
+    button("Free both seats", "btkkick")
+    ctl("separator", {})
+    button("Set P1 pull spot (my tile)", "btkspot1")
+    button("Set P2 pull spot (my tile)", "btkspot2")
+    live(function()
+        return BK.setupText() .. "\nPull P1: (" .. cfg.BTKSpot1X .. "," .. cfg.BTKSpot1Y .. ")  P2: (" .. cfg.BTKSpot2X .. "," .. cfg.BTKSpot2Y .. ")"
+    end)
+    ctl("separator", {})
+    button("Take bets", "btkbet")
+    button("Chandeliers on / off", "btkchand")
+    button("Check gems", "btkgems")
+    button("Drop prize", "btkdrop")
+    button("Reset round", "btkreset")
+    ctl("separator", {})
+    live(function() return "Wrench Pull: " .. (cfg.WrenchMode == 1 and "ON" or "off") .. "   Body Wrench: " .. (cfg.BodyWrench and "ON" or "off") end)
+    button("Toggle Wrench Pull", "wrp")
+    button("Toggle Body Wrench", "bw")
+    live(function() return "Auto CV: " .. (cfg.AutoCV and "ON" or "off") end)
+    button("Toggle Auto CV", "autocv")
+    live(function() return "Gem Pop: " .. (cfg.GemPop and "ON" or "off") end)
+    button("Toggle Gem Pop", "gempop")
+    button("Convert locks now", "cv")
+    ctl("separator", {})
+    live(function() return "Blacklisted UIDs: " .. BL.count() .. (BL.lastSync and ("  (synced " .. BL.lastSync .. ")") or "") end)
+    button("Sync Blacklist (GitHub)", "btksync")
+    ctl("separator", {})
+    input("Join word", "BTKJoinWord")
+    input("Seconds to say stop/go", "BTKStopWait")
+    input("Tax %", "BTKTaxPct")
+    input("Tax share %", "BTKTaxShare")
+    input("Break timeout (s)", "BTKAutoTimeout")
+    input("Telephone number", "BTKPhone")
+end
+
+local function updateUI()
+    local now = Script.GetTime()
+    if not ui.shown or now - ui.last < 500 then return end
+    ui.last = now
+    for id, fn in pairs(ui.live) do
+        local good, text = pcall(fn)
+        if good then UI.Set(id, { text = text }) end
+    end
+end
+
+local function onUI(id, event, value)
+    if id == WIN and event == "close" then ui.shown = false; return end
+    local handler = ui.handlers[id]
+    if handler then
+        local good, err = pcall(handler, event, value)
+        if not good then addLog("Errors", "UI: " .. tostring(err)) end
+    end
+end
+
+registerCommand("imgui", "/imgui", "Show or hide the panel.", function()
+    ui.shown = not ui.shown
+    UI.Set(WIN, { visible = ui.shown })
+end)
+
+-- HOOKS
+-- Wrench Pull: tap a player with the Wrench selected (/wrp on) to pull them, the same popup click as a
+-- manual Pull button. /bw lets a touch on their BODY count too, not just the wrench-tool tap.
+local WR = { DEDUPE = 600, ITEM = 32, REACH_SQ = 1280, seen = { packet = {}, body = {} } }
+function WR.seenRecently(source, netid)
+    local t = WR.seen[source][netid]
+    return t ~= nil and (Script.GetTime() - t) < WR.DEDUPE
+end
+function WR.handle(netid, source)
+    netid = tonumber(netid)
+    if not netid or cfg.WrenchMode == 0 then return false end
+    local me = localPlayer()
+    if me and tonumber(me.netid) == netid then return false end      -- never act on yourself
+    sendDialogReturn("dialog_name|popup\nnetID|" .. netid .. "|\nbuttonClicked|pull")
+    WR.seen[source][netid] = Script.GetTime()
+    return true
+end
+function WR.selected()
+    local ok, info = pcall(GetPlayerInfo)
+    return ok and type(info) == "table" and type(info.backpack) == "table" and tonumber(info.backpack.selected) == WR.ITEM
+end
+function WR.target(x, y)                                              -- nearest other player within reach, or nil
+    if not x or not y then return nil end
+    local me = localPlayer()
+    local myId = me and tonumber(me.netid)
+    if not myId then return nil end
+    local ok, list = pcall(Client.GetPlayers)
+    if not ok or type(list) ~= "table" then return nil end
+    local best, bestD = nil, nil
+    for _, pl in ipairs(list) do
+        local id = type(pl) == "table" and tonumber(pl.netid) or nil
+        local pp = type(pl) == "table" and pl.pos or nil
+        local px, py = type(pp) == "table" and tonumber(pp.x), type(pp) == "table" and tonumber(pp.y)
+        if id and px and py and id ~= myId then
+            local d = (px - x) ^ 2 + (py - y) ^ 2
+            if d <= WR.REACH_SQ and (not bestD or d < bestD) then best, bestD = id, d end
+        end
+    end
+    return best
+end
+function WR.body(x, y)
+    if cfg.WrenchMode == 0 or not cfg.BodyWrench or not WR.selected() then return false end
+    local netid = WR.target(x, y)
+    if not netid then return false end
+    if WR.seenRecently("body", netid) or WR.seenRecently("packet", netid) then return true end
+    return WR.handle(netid, "body")
+end
+local okT, tTypes = pcall(function() return Input.GetTypes() end)
+WR.types = (okT and type(tTypes) == "table") and tTypes or nil
+function WR.onInput(kind, sx, sy)
+    if cfg.WrenchMode == 0 or not cfg.BodyWrench or not WR.types or kind ~= WR.types.PointerDown then return end
+    sx, sy = tonumber(sx), tonumber(sy)
+    if not sx or not sy then return end
+    local ok, wx, wy = pcall(Client.ScreenToWorld, sx, sy)
+    if ok and tonumber(wx) and tonumber(wy) then WR.body(tonumber(wx), tonumber(wy)) end
+end
+
+local function onSendPacket(kind, packet)
+    if type(packet) ~= "string" then return false end
+    local wnetid = packet:match("^action|wrench\n|netid|(%d+)$")
+    if wnetid then
+        if WR.seenRecently("body", tonumber(wnetid)) then return true end   -- Body Wrench already handled this tap
+        if WR.handle(wnetid, "packet") then return true end
+        return false
+    end
+    local name, args = packet:match("^action|input\n|text|/(%w+)%s*(.*)$")
+    local lname = name and name:lower()
+    -- BTK/BJ actions are panel-only, except blacklist management commands. Wrench Pull and Body Wrench keep theirs.
+    local allowedBtkCmds = { btkban = true, btkunban = true, btkbans = true, btkblacklist = true, btksync = true }
+    if lname and (lname:match("^btk") or lname:match("^bj")) and not allowedBtkCmds[lname] then return false end
+    local fn = lname and commands[lname]
+    if not fn then return false end
+    local ok, err = pcall(fn, trim(args))
+    if not ok then addLog("Errors", "/" .. name .. " failed: " .. tostring(err)) end
+    return true
+end
+
+local function onSendPacketRaw(packet)
+    if type(packet) == "table" and packet.type == 0 and tonumber(packet.x) and tonumber(packet.y) and (tonumber(packet.x) > 0 or tonumber(packet.y) > 0) then
+        S.lastPos = { x = math.floor(packet.x / 32), y = math.floor(packet.y / 32) }
+    end
+    return false
+end
 
 local function onVariant(v)
     if type(v) ~= "table" then return false end
