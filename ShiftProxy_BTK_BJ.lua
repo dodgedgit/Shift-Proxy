@@ -560,9 +560,8 @@ end
 BK.PRESETS = {
     -- ["MYWORLD"] = { center = {41, 51}, mag = {49, 48}, b1 = {{38, 50}, {39, 50}}, b2 = {{44, 50}, {45, 50}},
     --                 p1 = {{36, 52}}, p2 = {{46, 52}}, tax = {} },
-    -- Room 1 of BTK11. Pull spots (spot1/spot2) are NOT set yet -- run
-    -- /btkspot1 and /btkspot2 standing on each pull tile, or they get added here once you give them.
-    ["BTK11#1"] = { center = { 34, 38 }, mag = { 50, 42 },
+    -- Room 1 of BTK11, pull spots read from your video (P1 31,40  P2 37,40). Rooms 2-6 have no pull spots yet.
+    ["BTK11#1"] = { center = { 34, 38 }, mag = { 50, 42 }, spot1 = { 31, 40 }, spot2 = { 37, 40 },
                     b1 = { { 31, 40 }, { 30, 40 } }, b2 = { { 37, 40 }, { 38, 40 } },
                     p1 = { { 31, 38 }, { 30, 38 }, { 29, 38 } }, p2 = { { 38, 38 }, { 39, 38 }, { 40, 38 } },
                     tax = { { 35, 36 }, { 34, 36 }, { 33, 36 } } },
@@ -747,9 +746,21 @@ function BK.valueAt(tiles)
     BK.onTiles(tiles, function(o) if BK.VAL[o.id] then total = total + o.amount * BK.VAL[o.id] end end)
     return total
 end
+-- Gems scatter when a chandelier breaks and can land a little off the exact tile (or on its edge), so they are matched
+-- against the break tile's area plus a margin of one tile left/right, not only the exact tile. Each gem counts once.
+function BK.onGemArea(tiles, fn)
+    for _, o in ipairs(objectsList()) do
+        if o.id == 112 and o.pos then
+            local px, py = o.pos.x, o.pos.y
+            for _, t in ipairs(tiles) do
+                if px >= t.x * 32 - 32 and px < t.x * 32 + 64 and py >= t.y * 32 - 16 and py < t.y * 32 + 48 then fn(o); break end
+            end
+        end
+    end
+end
 function BK.gemsAt(tiles)
     local total = 0
-    BK.onTiles(tiles, function(o) if o.id == 112 then total = total + o.amount end end)
+    BK.onGemArea(tiles, function(o) total = total + (tonumber(o.amount) or 0) end)
     return total
 end
 function BK.pickupAt(tiles)
@@ -780,8 +791,8 @@ function BK.tileHasSpace(t, wl)
 end
 -- Gems: pick them up off the break tiles. Gems left from an earlier round were counted for the next one.
 function BK.pickupGems(tiles)
-    BK.onTiles(tiles, function(o)
-        if o.id == 112 then SendPacketRaw(false, { type = 11, value = o.oid, x = o.pos.x, y = o.pos.y }) end
+    BK.onGemArea(tiles, function(o)
+        SendPacketRaw(false, { type = 11, value = o.oid, x = o.pos.x, y = o.pos.y })
     end)
 end
 function BK.clearGemsSteps(steps, p)             -- stand at the centre first; up to 3 passes, only while gems remain
@@ -2031,4 +2042,5 @@ S.btk.ch.active = false
 pcall(UI.Clear)
 for _, h in ipairs(S.hooks) do pcall(Script.Off, h.event, h.name) end
 say("`4Shift BTK unloaded.")
+
 KillMe()
