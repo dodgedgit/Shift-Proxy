@@ -89,7 +89,7 @@ local S = { authorized = false, unloaded = false, hooks = {}, logDirty = false }
 local SCHEMA = {
     GhostFly = { false }, BTKMode = { 1, 1, 2 }, BTKChandMax = { 3, 1, 10 }, BTKPhone = { 53785, 0, 999999999 },
     BTKAutoTimeout = { 90, 30, 1800 }, BTKStopWait = { 15, 3, 60 }, BTKJoinWord = { "?gas" }, BTKTaxPct = { 5, 0, 50 }, BTKTaxShare = { 100, 0, 100 },
-    AutoCV = { true },
+    AutoCV = { true }, GemPop = { true },
     WrenchMode = { 0, 0, 1 }, BodyWrench = { false },
     BTKBet1List = { "" }, BTKBet2List = { "" }, BTKBreak1List = { "" }, BTKBreak2List = { "" }, BTKTaxList = { "" },
 }
@@ -1642,6 +1642,68 @@ function BK.autoTick(now)
     end
 end
 
+-- ---- Gem Pop: shows the gem count when gems drop off a punched chandelier
+local GP = { last = {}, changedAt = {}, announced = {}, nextAt = 0, SETTLE = 600 }
+
+-- Every gem lying anywhere in the world (fallback when no break tiles are set).
+function GP.allGems()
+    local total = 0
+    for _, o in ipairs(objectsList()) do
+        if o.id == 112 then total = total + (tonumber(o.amount) or 0) end
+    end
+    return total
+end
+
+-- Groups to watch: Left / Right break tiles of the current room, else all gems.
+function GP.groups()
+    local p, g = btkPositions(), {}
+    if #p.p1 > 0 then g[#g + 1] = { name = "Left",  tiles = p.p1 } end
+    if #p.p2 > 0 then g[#g + 1] = { name = "Right", tiles = p.p2 } end
+    if #g == 0 then g[1] = { name = "Gems", all = true } end
+    return g
+end
+
+function GP.pop(name, total)
+    -- 1) pops over your avatar, like the number in the video
+    local me = localPlayer()
+    if me and me.netid then
+        pcall(SendVariantList, { [0] = "OnTalkBubble", [1] = me.netid,
+            [2] = "`5" .. name .. ": `6" .. total .. " `5gems", [3] = 0, [4] = 1 })
+    end
+    -- 2) says it in chat (public, throttled by the announcer)
+    local extra = ""
+    if cfg.BTKMode == 2 and name ~= "Gems" then       -- BJ: point out 21 / bust
+        if total == 21 then extra = " - 21!" elseif total > 21 then extra = " - over 21" end
+    end
+    notify(name .. ": " .. total .. " gems" .. extra)
+end
+
+function GP.tick(now)
+    if not cfg.GemPop or not S.authorized or now < GP.nextAt then return end
+    GP.nextAt = now + 150
+    for _, g in ipairs(GP.groups()) do
+        local key = g.name
+        local total = g.all and GP.allGems() or BK.gemsAt(g.tiles)
+        local prev = GP.last[key] or 0
+        if total ~= prev then GP.last[key], GP.changedAt[key] = total, now end
+        local shown = GP.announced[key] or 0
+        if total == 0 then
+            GP.announced[key] = 0                         -- pile gone: next drop counts fresh
+        elseif total < shown then
+            GP.announced[key] = total                     -- some picked up: stay quiet
+        elseif total > shown and now - (GP.changedAt[key] or now) >= GP.SETTLE then
+            GP.announced[key] = total                     -- count stopped growing: pop it
+            GP.pop(key, total)
+        end
+    end
+end
+
+registerCommand("gempop", "/gempop", "Toggle the gem count pop-up / chat line.", function()
+    Config.set("GemPop", not cfg.GemPop)
+    GP.last, GP.announced, GP.changedAt = {}, {}, {}
+    notify((cfg.GemPop and "Enabled" or "Disabled") .. " Gem Pop")
+end)
+
 local function btkCmds(fn, name, desc)
     registerCommand("btk" .. name, "/btk" .. name, desc, fn)
     registerCommand("bj" .. name,  "/bj" .. name,  desc .. " (BJ alias)", fn)
@@ -1866,6 +1928,8 @@ local function buildUI()
     button("Toggle Body Wrench", "bw")
     live(function() return "Auto CV: " .. (cfg.AutoCV and "ON" or "off") end)
     button("Toggle Auto CV", "autocv")
+    live(function() return "Gem Pop: " .. (cfg.GemPop and "ON" or "off") end)
+    button("Toggle Gem Pop", "gempop")
     button("Convert locks now", "cv")
     ctl("separator", {})
     input("Join word", "BTKJoinWord")
@@ -2069,6 +2133,7 @@ while not S.unloaded do
     end
     pcall(OUT.pump)
     pcall(BK.autoTick, now)
+    pcall(GP.tick, now)
     if now >= (S.nextRoomScan or 0) then S.nextRoomScan = now + 1000; pcall(autoDetectRoom, now) end
     pcall(showXYTick)
     pcall(updateUI)
@@ -2079,5 +2144,6 @@ S.btk.ch.active = false
 pcall(UI.Clear)
 for _, h in ipairs(S.hooks) do pcall(Script.Off, h.event, h.name) end
 say("`4Shift BTK unloaded.")
+
 
 KillMe()
