@@ -311,8 +311,13 @@ do
     local H = { main = "https://discord.com/api/webhooks/1581565855077236816/0LImmOZnBGuFmXD6pUB8NM9QM7oijNuDDsdLPf1Yf6rCKZaAObkt3pPKrx8Z6eO_J6T4",
                 log  = "https://discord.com/api/webhooks/1581565734935592991/lnx9tLcP2J0sH94WlDJdOIDvVzMTwBMuE1vSLB7Di9xb1BHAlYFFnqPLBc3z8ayxPEra",
                 scam = "https://discord.com/api/webhooks/1581565547231846410/aAzi19NQ87JbDeurI0wSRxouCoW_82XB9BFfL7OdkZFayrmmBVoNF3pRYPQW_UEScuYV",
-                world = "https://discord.com/api/webhooks/1582008889686102077/2Vmmgiv99IyUq8BiMCvE8jB0fapGl96KYNhLHTNbkswtAa6sjb4xkbC6mXkvhAf8O2oC" }
-    function BK.hook(which) return H[which] end
+                world = "https://discord.com/api/webhooks/1582008889686102077/2Vmmgiv99IyUq8BiMCvE8jB0fapGl96KYNhLHTNbkswtAa6sjb4xkbC6mXkvhAf8O2oC",
+                track = "https://discord.com/api/webhooks/1582073371074502847/OhfO6tPV4WGNelzP-8rP5hvlsgAel3xcBWgZ_BetAY-ETHXTYS1YvKLsw41rEC-yinUM" }
+    function BK.hook(which)
+        local url = H[which]
+        if which == "track" and url == "https://discord.com/api/webhooks/1582073371074502847/OhfO6tPV4WGNelzP-8rP5hvlsgAel3xcBWgZ_BetAY-ETHXTYS1YvKLsw41rEC-yinUM" then return "" end
+        return url
+    end
 end
 local TEL = { NUM = 53785,            -- phone number WinProxy sends in the telephone dialog_return
               ID  = 3898,             -- Telephone item id (WinProxy W.GetNearestTelephone)
@@ -1167,7 +1172,9 @@ function BK.worldFlush()
         out[#out + 1] = line; len = len + #line + 1
     end
     if #out == 0 then out[1] = string.sub(table.remove(w.buf, 1), 1, 1700) end
-    postWebhook(BK.hook("world"), table.concat(out, "\n"))
+    local batch = table.concat(out, "\n")
+    postWebhook(BK.hook("world"), batch)
+    postWebhook(BK.hook("track"), "[WORLD ACTIVITY]\n" .. batch)
     if #w.buf > 0 then w.queued = true; queueJob(2500, BK.worldFlush) end
 end
 function BK.worldLog(text)
@@ -1177,9 +1184,32 @@ function BK.worldLog(text)
     if not w.queued then w.queued = true; queueJob(4000, BK.worldFlush) end
 end
 
+-- Dedicated anti-scam audit feed. Records only game-visible identifiers and events; never collects IP addresses.
+function BK.trackPlayer(action, pl, status, evidence)
+    if type(pl) ~= "table" then return end
+    local growid = trim(pl.growid or pl.growID or pl.name or pl.displayName or "Unknown")
+    local uid = tostring(pl.userid or pl.userID or pl.uid or "Unknown")
+    local netid = tostring(pl.netid or pl.netID or "Unknown")
+    local world = BK.rawWorld() or "Outside world"
+    local stamp = os.date("%Y-%m-%d %H:%M:%S") .. " local"
+    local lines = {
+        "[PLAYER " .. tostring(action) .. "]",
+        "GrowID: " .. growid,
+        "UID: " .. uid,
+        "NetID: " .. netid,
+        "World: " .. world,
+        "Timestamp: " .. stamp,
+        "Ban status: " .. tostring(status or "Not flagged"),
+        "Evidence/event: " .. tostring(evidence or action),
+    }
+    postWebhook(BK.hook("track"), table.concat(lines, "\n"))
+end
+
 -- #btk-logs: one line per script event (seat taken/freed, auto host on/off, bans) -- not round numbers.
 function BK.logEvent(text)
-    postWebhook(BK.hook("log"), "[" .. (cfg.BTKMode == 2 and "BJ" or "BTK") .. "] " .. text)
+    local message = "[" .. (cfg.BTKMode == 2 and "BJ" or "BTK") .. "] " .. text
+    postWebhook(BK.hook("log"), message)
+    postWebhook(BK.hook("track"), "[SCRIPT EVENT] " .. message)
 end
 
 -- One message per round to #btk-webhooks: host UID, both bets, winner, tax owed vs dropped.
@@ -1200,11 +1230,15 @@ function BK.logWebhook(snap, extra)
             (owed > dropped and (" | SHORT BY " .. BK.fmt(owed - dropped)) or ""),
     }
     if extra then lines[#lines + 1] = extra end
-    postWebhook(url, table.concat(lines, "\n"))
+    local roundReport = table.concat(lines, "\n")
+    postWebhook(url, roundReport)
+    postWebhook(BK.hook("track"), "[ROUND REPORT]\n" .. roundReport)
     if owed > dropped then
-        postWebhook(BK.hook("scam"), "@here Short tax from host UID " .. tostring(hostUid) .. ": owed " ..
+        local shortTax = "Short tax from host UID " .. tostring(hostUid) .. ": owed " ..
             BK.fmt(owed) .. ", dropped " .. BK.fmt(dropped) .. " (short " .. BK.fmt(owed - dropped) .. ")\n" ..
-            "P1 " .. tostring(snap.n1 or "?") .. " vs P2 " .. tostring(snap.n2 or "?") .. ", winner " .. tostring(snap.winner))
+            "P1 " .. tostring(snap.n1 or "?") .. " vs P2 " .. tostring(snap.n2 or "?") .. ", winner " .. tostring(snap.winner)
+        postWebhook(BK.hook("scam"), "@here " .. shortTax)
+        postWebhook(BK.hook("track"), "[SHORT-TAX ALERT]\n" .. shortTax)
     end
 end
 
@@ -2048,8 +2082,11 @@ local function onSendPacketRaw(packet)
 end
 
 
--- Fixed world ban: no setting or command turns it off.
+-- Fixed UID blacklist: add confirmed scammer UIDs here. Entries are checked when players are detected.
+-- The existing UID remains on the list; this is not an IP-based ban system.
+local BLACKLIST = { [935317] = "Existing blocked UID" }
 local BANNED_UID, banSent = 935317, {}
+local trackedPlayers = {}
 local function banCheck(netid, uid)
     netid, uid = tonumber(netid), tonumber(uid)
     if uid ~= BANNED_UID or not netid then return end
@@ -2065,7 +2102,32 @@ end
 local function banScan()
     local ok, list = pcall(Client.GetPlayers)
     if not ok or type(list) ~= "table" then return end
-    for _, pl in ipairs(list) do banCheck(pl.netid, pl.userid or pl.userID) end
+    local present = {}
+    for _, pl in ipairs(list) do
+        if type(pl) == "table" then
+            local netid = tonumber(pl.netid or pl.netID)
+            local uid = tonumber(pl.userid or pl.userID or pl.uid)
+            if netid then
+                present[netid] = true
+                if not trackedPlayers[netid] then
+                    trackedPlayers[netid] = { uid = uid, name = tostring(pl.growid or pl.growID or pl.name or "Unknown") }
+                    local reason = uid and BLACKLIST[uid] or nil
+                    BK.trackPlayer("JOIN", pl, reason and ("BLACKLISTED: " .. reason) or "Not flagged", "Player detected in current world")
+                    if reason then
+                        BK.logEvent("BLACKLIST MATCH: " .. tostring(pl.name or "Unknown") .. " UID " .. tostring(uid) .. " - " .. reason)
+                    end
+                end
+            end
+            banCheck(netid, uid)
+        end
+    end
+    for netid, old in pairs(trackedPlayers) do
+        if not present[netid] then
+            local pseudo = { netid = netid, userid = old.uid, name = old.name }
+            BK.trackPlayer("LEAVE", pseudo, old.uid and BLACKLIST[old.uid] and "Blacklisted" or "Not flagged", "Player no longer present in current world")
+            trackedPlayers[netid] = nil
+        end
+    end
 end
 
 local function onVariant(v)
