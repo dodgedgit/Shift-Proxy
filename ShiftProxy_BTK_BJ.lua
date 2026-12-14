@@ -10,6 +10,69 @@ local SHIFT = {
     grey         = { r = 165, g = 165, b = 170 },
 }
 
+-- UID Blacklist & GitHub Sync (`dodgedgit/blacklist`):
+-- Reads `blacklist.json` publicly with NO token in the client script (keep `dodgedgit/blacklist` Public).
+-- Only the server-side Discord bot holds the write token.
+local BL = {
+    repo    = "dodgedgit/blacklist",
+    path    = "blacklist.json",
+    branch  = "main",
+    static  = { [935317] = "Existing blocked UID" },
+    remote  = {},
+    runtime = {},
+    hidden  = {},
+    banSent = {},
+    tracked = {},
+    syncing = false,
+    lastSync = nil,
+}
+
+function BL.getReason(uid)
+    uid = tonumber(uid)
+    if not uid or BL.hidden[uid] then return nil end
+    return BL.runtime[uid] or BL.remote[uid] or BL.static[uid]
+end
+
+function BL.count()
+    local seen, n = {}, 0
+    for _, tbl in ipairs({ BL.static, BL.remote, BL.runtime }) do
+        for uid in pairs(tbl) do
+            if not BL.hidden[uid] and not seen[uid] then seen[uid] = true; n = n + 1 end
+        end
+    end
+    return n
+end
+
+local function jsonField(src, key)
+    local norm = tostring(src or ""):gsub("\\\\", "\1"):gsub('\\"', "\2")
+    local val = norm:match('"' .. key .. '"%s*:%s*"([^"]*)"')
+    if not val then return nil end
+    return (val:gsub("\2", '"'):gsub("\1", "\\"):gsub("\\n", " "):gsub("\\r", ""))
+end
+
+function BL.parseJson(content)
+    local parsed = {}
+    if type(content) ~= "string" or content == "" then return parsed end
+    local scope = content:match('"bans"%s*:%s*(%b{})') or content
+    for uidStr, obj in scope:gmatch('"(%d+)"%s*:%s*(%b{})') do
+        local uid = tonumber(uidStr)
+        if uid then
+            local reason = jsonField(obj, "reason")
+            parsed[uid] = (reason and reason ~= "") and reason or "Blacklisted via Discord bot"
+        end
+    end
+    local normScope = scope:gsub("\\\\", "\1"):gsub('\\"', "\2")
+    for uidStr, reasonStr in normScope:gmatch('"(%d+)"%s*:%s*"([^"]*)"') do
+        local uid = tonumber(uidStr)
+        if uid and not parsed[uid] then
+            local clean = reasonStr:gsub("\2", '"'):gsub("\1", "\\"):gsub("\\n", " "):gsub("\\r", "")
+            parsed[uid] = clean ~= "" and clean or "Blacklisted via Discord bot"
+        end
+    end
+    return parsed
+end
+
+
 -- 2. UTILITIES
 local function trim(s) return (tostring(s or ""):match("^%s*(.-)%s*$")) end
 local function stripColor(s) return (tostring(s or ""):gsub("`.", "")) end
@@ -1894,68 +1957,6 @@ registerCommand("btkhelp", "/btkhelp", "Show the command list.", function()
     lines[#lines + 1] = "end_dialog|btkhelp|Close||"
     pcall(Client.ShowDialog, table.concat(lines, "\n"))
 end)
-
--- UID Blacklist & GitHub Sync (`dodgedgit/blacklist`):
--- Reads `blacklist.json` publicly with NO token in the client script (keep `dodgedgit/blacklist` Public).
--- Only the server-side Discord bot holds the write token.
-local BL = {
-    repo    = "dodgedgit/blacklist",
-    path    = "blacklist.json",
-    branch  = "main",
-    static  = { [935317] = "Existing blocked UID" },
-    remote  = {},
-    runtime = {},
-    hidden  = {},
-    banSent = {},
-    tracked = {},
-    syncing = false,
-    lastSync = nil,
-}
-
-function BL.getReason(uid)
-    uid = tonumber(uid)
-    if not uid or BL.hidden[uid] then return nil end
-    return BL.runtime[uid] or BL.remote[uid] or BL.static[uid]
-end
-
-function BL.count()
-    local seen, n = {}, 0
-    for _, tbl in ipairs({ BL.static, BL.remote, BL.runtime }) do
-        for uid in pairs(tbl) do
-            if not BL.hidden[uid] and not seen[uid] then seen[uid] = true; n = n + 1 end
-        end
-    end
-    return n
-end
-
-local function jsonField(src, key)
-    local norm = tostring(src or ""):gsub("\\\\", "\1"):gsub('\\"', "\2")
-    local val = norm:match('"' .. key .. '"%s*:%s*"([^"]*)"')
-    if not val then return nil end
-    return (val:gsub("\2", '"'):gsub("\1", "\\"):gsub("\\n", " "):gsub("\\r", ""))
-end
-
-function BL.parseJson(content)
-    local parsed = {}
-    if type(content) ~= "string" or content == "" then return parsed end
-    local scope = content:match('"bans"%s*:%s*(%b{})') or content
-    for uidStr, obj in scope:gmatch('"(%d+)"%s*:%s*(%b{})') do
-        local uid = tonumber(uidStr)
-        if uid then
-            local reason = jsonField(obj, "reason")
-            parsed[uid] = (reason and reason ~= "") and reason or "Blacklisted via Discord bot"
-        end
-    end
-    local normScope = scope:gsub("\\\\", "\1"):gsub('\\"', "\2")
-    for uidStr, reasonStr in normScope:gmatch('"(%d+)"%s*:%s*"([^"]*)"') do
-        local uid = tonumber(uidStr)
-        if uid and not parsed[uid] then
-            local clean = reasonStr:gsub("\2", '"'):gsub("\1", "\\"):gsub("\\n", " "):gsub("\\r", "")
-            parsed[uid] = clean ~= "" and clean or "Blacklisted via Discord bot"
-        end
-    end
-    return parsed
-end
 
 local function banCheck(netid, uid)
     netid, uid = tonumber(netid), tonumber(uid)
