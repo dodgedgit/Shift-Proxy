@@ -89,7 +89,7 @@ local S = { authorized = false, unloaded = false, hooks = {}, logDirty = false }
 local SCHEMA = {
     GhostFly = { false }, BTKMode = { 1, 1, 2 }, BTKChandMax = { 3, 1, 10 }, BTKPhone = { 53785, 0, 999999999 },
     BTKAutoTimeout = { 90, 30, 1800 }, BTKStopWait = { 15, 3, 60 }, BTKJoinWord = { "?gas" }, BTKTaxPct = { 5, 0, 50 }, BTKTaxShare = { 100, 0, 100 },
-    AutoCV = { false },
+    AutoCV = { true },
     WrenchMode = { 0, 0, 1 }, BodyWrench = { false },
     BTKBet1List = { "" }, BTKBet2List = { "" }, BTKBreak1List = { "" }, BTKBreak2List = { "" }, BTKTaxList = { "" },
 }
@@ -292,7 +292,7 @@ end
 local function sendChat(text) SendPacket(2, "action|input\n|text|" .. text) end
 
 -- /xy: a persistent on-screen readout of your current tile (x, y), so you can walk a room and note every
--- tile down for a preset (center, bet, break, tax, pull spots) without going through the guided setup flow.
+-- tile down for a preset (center, bet, break, tax, pull spots).
 S.showXY = false
 local function showXYTick()
     if not S.showXY then return end
@@ -532,7 +532,8 @@ local function chandStart()
     if ch.active then notify("`cChandelier manager is already running."); return end
     ch.tiles = {}
     for _, side in ipairs({ p.p1, p.p2 }) do
-        for _, t in ipairs(side) do
+        for k, t in ipairs(side) do
+            if cfg.BTKMode == 2 and k > 1 then break end      -- BJ: 1 chandelier tile per player, 3 placements on it
             local entry = { x = t.x, y = t.y, n = 0, placed = false, at = 0, seen = false, fails = 0 }
             if not chandTileEmpty(entry) then entry.n, entry.placed, entry.at, entry.seen = 1, true, Script.GetTime(), true end   -- already built
             ch.tiles[#ch.tiles + 1] = entry
@@ -552,14 +553,14 @@ local function chandText()
     return ch.status .. (#parts > 0 and ("\n" .. table.concat(parts, "  ")) or "")
 end
 
--- ---- Per-world BTK layouts + guided setup (punch the tiles)
+-- ---- Per-world BTK layouts
 -- Every world keeps its own layout (host centre, Magplant, bet / break / tax tiles). Entering a world loads its layout, so
 -- coordinates of one world can never be used in another. Layouts live in memory while the script runs; to keep them for
 -- the next run, press /btkexport and paste the printed lines into BK.PRESETS below.
 BK.PRESETS = {
     -- ["MYWORLD"] = { center = {41, 51}, mag = {49, 48}, b1 = {{38, 50}, {39, 50}}, b2 = {{44, 50}, {45, 50}},
     --                 p1 = {{36, 52}}, p2 = {{46, 52}}, tax = {} },
-    -- Room 1 of BTK11, from your guided setup. Pull spots (spot1/spot2) are NOT set yet -- run
+    -- Room 1 of BTK11. Pull spots (spot1/spot2) are NOT set yet -- run
     -- /btkspot1 and /btkspot2 standing on each pull tile, or they get added here once you give them.
     ["BTK11#1"] = { center = { 34, 38 }, mag = { 50, 42 },
                     b1 = { { 31, 40 }, { 30, 40 } }, b2 = { { 37, 40 }, { 38, 40 } },
@@ -588,10 +589,9 @@ BK.PRESETS = {
 }
 BK.KEYS = { "BTKSpot1X", "BTKSpot1Y", "BTKSpot2X", "BTKSpot2Y", "BTKCenterX", "BTKCenterY", "BTKMagX", "BTKMagY", "BTKBet1List", "BTKBet2List", "BTKBreak1List", "BTKBreak2List", "BTKTaxList" }
 S.btkWorlds = {}
--- Only this world runs the auto host / guided setup. Each room in it keeps its own tile set, via /btkroom.
+-- Only this world runs the auto host. Each room in it keeps its own tile set, via /btkroom.
 local LOCKED_WORLD = "BTK11"
 S.btk.room = 1
-S.btk.setup = { active = false, step = 0 }
 function BK.worldKey(name)
     name = trim(tostring(name or "")):upper()
     return name ~= "" and name or nil
@@ -657,7 +657,6 @@ function BK.onWorld(name)
     if b.auto.on then BK.autoStop("`cWorld changed, auto host stopped.") end
     if b.ch.active then chandStop() end
     b.ch.busy = false
-    if b.setup.active then b.setup.active = false end
     BK.fly(false)
     b.p1, b.p2, b.total, b.tax, b.prize, b.winner, b.n1, b.n2 = 0, 0, 0, 0, 0, nil, nil, nil
     b.waitMag = false
@@ -671,7 +670,7 @@ function BK.onWorld(name)
     local how = BK.loadWorld(key)
     if key and S.authorized then
         if how then notify("Room " .. S.btk.room .. " layout loaded" .. (how == "preset" and " (preset)" or ""))
-        else notify("No layout saved for room " .. S.btk.room .. " yet. Press Guided setup.") end
+        else notify("No layout saved for room " .. S.btk.room .. " yet. Use /xy and BK.PRESETS to add one.") end
     end
 end
 -- Switch which room's tile set is active; reloads it right away (stays in the same world).
@@ -704,96 +703,8 @@ local function autoDetectRoom(now)
     end
 end
 
-BK.STEPS = {
-    { id = "center", text = "stand on your host tile, then punch ANY block" },
-    { id = "mag",    text = "punch the MAGPLANT",                                   optional = true },
-    { id = "b1",     text = "punch the P1 BET tiles (max 2)",   key = "BTKBet1List",   max = 2, label = "Bet P1" },
-    { id = "b2",     text = "punch the P2 BET tiles (max 2)",   key = "BTKBet2List",   max = 2, label = "Bet P2" },
-    { id = "p1",     text = "punch the P1 BREAK tiles (max 3)", key = "BTKBreak1List", max = 3, label = "Break P1" },
-    { id = "p2",     text = "punch the P2 BREAK tiles (max 3)", key = "BTKBreak2List", max = 3, label = "Break P2" },
-    { id = "tax",    text = "punch the TAX tiles (max 5)",      key = "BTKTaxList",    max = 5, label = "Tax Tile", optional = true },
-}
 function BK.setupText()
-    local st = S.btk.setup
-    local head = "World: " .. tostring(S.btk.world or "none") .. (BK.layoutReady() and "   layout ready" or "   layout incomplete")
-    if not st.active then return head end
-    local s = BK.STEPS[st.step]
-    return head .. string.format("\nSETUP %d/%d: %s%s", st.step, #BK.STEPS, s.text, s.optional and " (or press Next to skip)" or "")
-end
-function BK.setupPrompt()
-    local st = S.btk.setup
-    local s = BK.STEPS[st.step]
-    notify(string.format("Setup %d/%d: %s", st.step, #BK.STEPS, s.text))
-    if s.key then say("`wDone with this step? Press `bSetup: next step`w in the panel. Cancel with `bSetup: cancel`w.")
-    elseif s.optional then say("`wNot needed? Press `bSetup: next step`w to skip.") end
-end
-function BK.setupStart()
-    local st, b = S.btk.setup, S.btk
-    if st.active then notify("`cSetup is already running. Use Setup: next step or Setup: cancel in the panel."); return end
-    if b.busy or b.auto.on then notify("`cStop the auto host / wait for the running action first."); return end
-    local key = BK.currentWorld()
-    if not key then notify("`cJoin the BTK world first."); return end
-    if b.world ~= key then BK.loadWorld(key) end
-    st.active, st.step, st.backup, st.lastX, st.lastY, st.lastAt = true, 1, BK.snapshot(), nil, nil, 0
-    BK.restore(nil)                                   -- start from an empty layout for this world
-    notify("Guided setup for " .. key .. ". Punches only select tiles, nothing breaks.")
-    BK.setupPrompt()
-end
-function BK.setupFinish()
-    local st = S.btk.setup
-    st.active = false
-    BK.saveWorld()
-    notify("Setup done for " .. tostring(S.btk.world) .. (BK.layoutReady() and ". Ready to host." or ". Still incomplete."))
-    say("`wCentre: `2(" .. cfg.BTKCenterX .. "," .. cfg.BTKCenterY .. ")  `wMag: `2(" .. cfg.BTKMagX .. "," .. cfg.BTKMagY .. ")")
-    say("`wBet P1: `2" .. btkListText("BTKBet1List") .. "  `wBet P2: `2" .. btkListText("BTKBet2List"))
-    say("`wBreak P1: `2" .. btkListText("BTKBreak1List") .. "  `wBreak P2: `2" .. btkListText("BTKBreak2List") .. "  `wTax: `2" .. btkListText("BTKTaxList"))
-end
-function BK.setupAdvance()
-    local st = S.btk.setup
-    st.step = st.step + 1
-    if st.step > #BK.STEPS then BK.setupFinish(); return end
-    BK.setupPrompt()
-end
-function BK.setupNext()
-    local st = S.btk.setup
-    if not st.active then notify("`cNo setup running. Press Guided setup first."); return end
-    local s = BK.STEPS[st.step]
-    local have
-    if s.id == "center" then have = cfg.BTKCenterX > 0
-    elseif s.id == "mag" then have = cfg.BTKMagX > 0
-    else have = #btkList(s.key) > 0 end
-    if not have and not s.optional then notify("`cThis step needs at least one tile: " .. s.text); return end
-    BK.setupAdvance()
-end
-function BK.setupCancel()
-    local st = S.btk.setup
-    if not st.active then notify("`cNo setup is running."); return end
-    st.active = false
-    BK.restore(st.backup)
-    BK.saveWorld()
-    notify("Setup cancelled, the old layout is back")
-end
--- One punch (already cancelled in the packet hook) arrives here on the main loop.
-function BK.setupPunch(x, y)
-    local st = S.btk.setup
-    if not st.active then return end
-    local s = BK.STEPS[st.step]
-    if s.id == "center" then
-        local cx, cy = tilePosAny()
-        if not cx then notify("`cYou are not in a world."); return end
-        Config.set("BTKCenterX", cx); Config.set("BTKCenterY", cy)
-        BK.saveWorld()
-        notify(string.format("Host centre set to (%d, %d)", cx, cy))
-        BK.setupAdvance()
-    elseif s.id == "mag" then
-        Config.set("BTKMagX", x); Config.set("BTKMagY", y)
-        BK.saveWorld()
-        notify(string.format("Magplant set to (%d, %d)", x, y))
-        BK.setupAdvance()
-    else
-        BK.listAdd(s.key, s.max, s.label, x, y)
-        if #btkList(s.key) >= s.max then BK.setupAdvance() end
-    end
+    return "World: " .. tostring(S.btk.world or "none") .. (BK.layoutReady() and "   layout ready" or "   layout incomplete")
 end
 function BK.exportWorld()
     local key = S.btk.world
@@ -1699,9 +1610,6 @@ btkCmds(function() BK.listClear("BTKBet1List", "Bet P1") end, "clearbet1", "Clea
 btkCmds(function() BK.listClear("BTKBet2List", "Bet P2") end, "clearbet2", "Clear the Bet P2 tiles.")
 btkCmds(function() BK.listClear("BTKTaxList", "Tax") end, "cleartax", "Clear the tax tiles.")
 btkCmds(function() if S.btk.ch.active then chandStop("stopped by you.") else chandStart() end end, "chand", "Start or stop the chandelier manager.")
-btkCmds(function() BK.setupStart() end, "setup", "Guided setup: punch the tiles as the chat asks (saved for this world).")
-btkCmds(function() BK.setupNext() end, "next", "Next / skip step of the guided setup.")
-btkCmds(function() BK.setupCancel() end, "cancel", "Cancel the guided setup and keep the old layout.")
 btkCmds(function() BK.exportWorld() end, "export", "Print this world's layout as a BK.PRESETS line.")
 btkCmds(function() BK.restore(nil); BK.saveWorld(); notify("Layout of " .. tostring(S.btk.world) .. " cleared") end, "clearworld", "Forget this world's BTK layout.")
 btkCmds(function() BK.resetRound() end, "reset", "Forget the current round (bets stay in your backpack, nothing is dropped).")
@@ -1809,8 +1717,7 @@ local function showMenu()
     local d = { "add_label_with_icon|big|`4Shift `wBTK / BJ|left|340|",
         "add_textbox|`wMode: `2" .. (cfg.BTKMode == 2 and "BJ" or "BTK") .. "  `wAuto: `2" .. (S.btk.auto.on and "ON" or "OFF") .. "|left|",
         "add_textbox|" .. BK.setupText():gsub("\n", " ") .. "|left|", "add_spacer|small|" }
-    for _, e in ipairs({ { "setup", "Guided setup" }, { "next", "Setup: next" }, { "cancel", "Setup: cancel" },
-        { "bet", "Take bets" }, { "gems", "Check gems" }, { "drop", "Drop prize" }, { "auto", "Full auto host" },
+    for _, e in ipairs({ { "bet", "Take bets" }, { "gems", "Check gems" }, { "drop", "Drop prize" }, { "auto", "Full auto host" },
         { "autofull", "Full Auto Host" },
         { "chand", "Chandeliers on/off" }, { "", "Switch BTK / BJ" }, { "reset", "Reset round" } }) do
         d[#d + 1] = "add_button|btk" .. e[1] .. "|`w" .. e[2] .. "|noflags|0|0|"
@@ -1894,9 +1801,6 @@ local function buildUI()
     button("Start / stop FULL AUTO HOST (pulls players)", "btkautofull")
     button("Free both seats", "btkkick")
     ctl("separator", {})
-    button("Guided setup", "btksetup")
-    button("Setup: next step", "btknext")
-    button("Setup: cancel", "btkcancel")
     button("Set P1 pull spot (my tile)", "btkspot1")
     button("Set P2 pull spot (my tile)", "btkspot2")
     live(function()
@@ -2027,17 +1931,6 @@ end
 local function onSendPacketRaw(packet)
     if type(packet) == "table" and packet.type == 0 and tonumber(packet.x) and tonumber(packet.y) and (tonumber(packet.x) > 0 or tonumber(packet.y) > 0) then
         S.lastPos = { x = math.floor(packet.x / 32), y = math.floor(packet.y / 32) }
-    end
-    if type(packet) == "table" and packet.type == 3 and S.btk and S.btk.setup and S.btk.setup.active then
-        local x, y = tonumber(packet.px), tonumber(packet.py)
-        if x and y and x >= 0 and y >= 0 then
-            local st, now = S.btk.setup, Script.GetTime()
-            if not (st.lastX == x and st.lastY == y and now - (st.lastAt or 0) < 800) then   -- a held punch repeats the packet
-                st.lastX, st.lastY, st.lastAt = x, y, now
-                queueJob(0, function() BK.setupPunch(x, y) end)
-            end
-            return true                                   -- the punch only selects the tile: nothing is broken or placed
-        end
     end
     return false
 end
