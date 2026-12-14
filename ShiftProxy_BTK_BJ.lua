@@ -1,3 +1,4 @@
+
 --[[ Shift Proxy, BTK / BJ only (CGT Lua API). Commands: /menu, /btkhelp, /unload ]]
 local SHIFT = {
     name         = "Shift Proxy",
@@ -314,9 +315,7 @@ do
                 world = "https://discord.com/api/webhooks/1582008889686102077/2Vmmgiv99IyUq8BiMCvE8jB0fapGl96KYNhLHTNbkswtAa6sjb4xkbC6mXkvhAf8O2oC",
                 track = "https://discord.com/api/webhooks/1582073371074502847/OhfO6tPV4WGNelzP-8rP5hvlsgAel3xcBWgZ_BetAY-ETHXTYS1YvKLsw41rEC-yinUM" }
     function BK.hook(which)
-        local url = H[which]
-        if which == "track" and url == "https://discord.com/api/webhooks/1582073371074502847/OhfO6tPV4WGNelzP-8rP5hvlsgAel3xcBWgZ_BetAY-ETHXTYS1YvKLsw41rEC-yinUM" then return "" end
-        return url
+        return H[which] or ""
     end
 end
 local TEL = { NUM = 53785,            -- phone number WinProxy sends in the telephone dialog_return
@@ -1966,6 +1965,9 @@ local function buildUI()
     button("Toggle Gem Pop", "gempop")
     button("Convert locks now", "cv")
     ctl("separator", {})
+    live(function() return "Blacklisted UIDs: " .. BL.count() .. (BL.lastSync and ("  (synced " .. BL.lastSync .. ")") or "") end)
+    button("Sync Blacklist (GitHub)", "btksync")
+    ctl("separator", {})
     input("Join word", "BTKJoinWord")
     input("Seconds to say stop/go", "BTKStopWait")
     input("Tax %", "BTKTaxPct")
@@ -2065,8 +2067,9 @@ local function onSendPacket(kind, packet)
     end
     local name, args = packet:match("^action|input\n|text|/(%w+)%s*(.*)$")
     local lname = name and name:lower()
-    -- BTK/BJ actions are panel-only: no slash command for them in chat. Wrench Pull and Body Wrench keep theirs.
-    if lname and (lname:match("^btk") or lname:match("^bj")) then return false end
+    -- BTK/BJ actions are panel-only, except blacklist management commands. Wrench Pull and Body Wrench keep theirs.
+    local allowedBtkCmds = { btkban = true, btkunban = true, btkbans = true, btkblacklist = true, btksync = true }
+    if lname and (lname:match("^btk") or lname:match("^bj")) and not allowedBtkCmds[lname] then return false end
     local fn = lname and commands[lname]
     if not fn then return false end
     local ok, err = pcall(fn, trim(args))
@@ -2082,23 +2085,86 @@ local function onSendPacketRaw(packet)
 end
 
 
--- Fixed UID blacklist: add confirmed scammer UIDs here. Entries are checked when players are detected.
--- The existing UID remains on the list; this is not an IP-based ban system.
-local BLACKLIST = { [935317] = "Existing blocked UID" }
-local BANNED_UID, banSent = 935317, {}
-local trackedPlayers = {}
+-- UID Blacklist & GitHub Sync (`dodgedgit/blacklist`):
+-- Static UIDs are permanent in this table; GitHub UIDs sync from `dodgedgit/blacklist/blacklist.json`;
+-- /btkban entries stay active until the script is reloaded or removed with /btkunban.
+local BL = {
+    repo    = "dodgedgit/blacklist",
+    path    = "blacklist.json",
+    branch  = "main",
+    token   = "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",
+    static  = { [935317] = "Existing blocked UID" },
+    remote  = {},
+    runtime = {},
+    hidden  = {},
+    banSent = {},
+    tracked = {},
+    syncing = false,
+    lastSync = nil,
+}
+
+function BL.getReason(uid)
+    uid = tonumber(uid)
+    if not uid or BL.hidden[uid] then return nil end
+    return BL.runtime[uid] or BL.remote[uid] or BL.static[uid]
+end
+
+function BL.count()
+    local seen, n = {}, 0
+    for _, tbl in ipairs({ BL.static, BL.remote, BL.runtime }) do
+        for uid in pairs(tbl) do
+            if not BL.hidden[uid] and not seen[uid] then seen[uid] = true; n = n + 1 end
+        end
+    end
+    return n
+end
+
+local function jsonField(src, key)
+    local norm = tostring(src or ""):gsub("\\\\", "\1"):gsub('\\"', "\2")
+    local val = norm:match('"' .. key .. '"%s*:%s*"([^"]*)"')
+    if not val then return nil end
+    return (val:gsub("\2", '"'):gsub("\1", "\\"):gsub("\\n", " "):gsub("\\r", ""))
+end
+
+function BL.parseJson(content)
+    local parsed = {}
+    if type(content) ~= "string" or content == "" then return parsed end
+    local scope = content:match('"bans"%s*:%s*(%b{})') or content
+    for uidStr, obj in scope:gmatch('"(%d+)"%s*:%s*(%b{})') do
+        local uid = tonumber(uidStr)
+        if uid then
+            local reason = jsonField(obj, "reason")
+            parsed[uid] = (reason and reason ~= "") and reason or "Blacklisted via Discord bot"
+        end
+    end
+    local normScope = scope:gsub("\\\\", "\1"):gsub('\\"', "\2")
+    for uidStr, reasonStr in normScope:gmatch('"(%d+)"%s*:%s*"([^"]*)"') do
+        local uid = tonumber(uidStr)
+        if uid and not parsed[uid] then
+            local clean = reasonStr:gsub("\2", '"'):gsub("\1", "\\"):gsub("\\n", " "):gsub("\\r", "")
+            parsed[uid] = clean ~= "" and clean or "Blacklisted via Discord bot"
+        end
+    end
+    return parsed
+end
+
 local function banCheck(netid, uid)
     netid, uid = tonumber(netid), tonumber(uid)
-    if uid ~= BANNED_UID or not netid then return end
+    if not netid or not uid then return end
+    local me = localPlayer()
+    if me and (tonumber(me.netid) == netid or tonumber(me.userid or me.userID) == uid) then return end
+    local reason = BL.getReason(uid)
+    if not reason then return end
     local now = Script.GetTime()
-    if banSent[netid] and now - banSent[netid] < 10000 then return end
-    banSent[netid] = now
+    if BL.banSent[netid] and now - BL.banSent[netid] < 10000 then return end
+    BL.banSent[netid] = now
     queueJob(300, function()
         sendDialogReturn("dialog_name|popup\nnetID|" .. netid .. "|\nbuttonClicked|world_ban")
-        pcall(SendPacket, 2, "action|input\n|text|banned agartomray you dog.")
-        BK.logEvent("Banned UID " .. BANNED_UID .. " (netid " .. netid .. ")")
+        pcall(SendPacket, 2, "action|input\n|text|Banned blacklisted UID " .. tostring(uid) .. " (" .. stripColor(reason):sub(1, 60) .. ").")
+        BK.logEvent("Banned UID " .. tostring(uid) .. " (netid " .. tostring(netid) .. ") - " .. tostring(reason))
     end)
 end
+
 local function banScan()
     local ok, list = pcall(Client.GetPlayers)
     if not ok or type(list) ~= "table" then return end
@@ -2109,26 +2175,133 @@ local function banScan()
             local uid = tonumber(pl.userid or pl.userID or pl.uid)
             if netid then
                 present[netid] = true
-                if not trackedPlayers[netid] then
-                    trackedPlayers[netid] = { uid = uid, name = tostring(pl.growid or pl.growID or pl.name or "Unknown") }
-                    local reason = uid and BLACKLIST[uid] or nil
+                local reason = uid and BL.getReason(uid) or nil
+                if not BL.tracked[netid] then
+                    BL.tracked[netid] = {
+                        uid = uid,
+                        name = tostring(pl.growid or pl.growID or pl.name or "Unknown"),
+                        flagged = reason ~= nil,
+                    }
                     BK.trackPlayer("JOIN", pl, reason and ("BLACKLISTED: " .. reason) or "Not flagged", "Player detected in current world")
                     if reason then
                         BK.logEvent("BLACKLIST MATCH: " .. tostring(pl.name or "Unknown") .. " UID " .. tostring(uid) .. " - " .. reason)
                     end
+                elseif reason and not BL.tracked[netid].flagged then
+                    BL.tracked[netid].flagged = true
+                    BK.logEvent("BLACKLIST MATCH (IN-WORLD): " .. tostring(pl.name or "Unknown") .. " UID " .. tostring(uid) .. " - " .. reason)
                 end
             end
             banCheck(netid, uid)
         end
     end
-    for netid, old in pairs(trackedPlayers) do
+    for netid, old in pairs(BL.tracked) do
         if not present[netid] then
             local pseudo = { netid = netid, userid = old.uid, name = old.name }
-            BK.trackPlayer("LEAVE", pseudo, old.uid and BLACKLIST[old.uid] and "Blacklisted" or "Not flagged", "Player no longer present in current world")
-            trackedPlayers[netid] = nil
+            local wasBanned = old.uid and BL.getReason(old.uid) or nil
+            BK.trackPlayer("LEAVE", pseudo, wasBanned and ("Blacklisted: " .. wasBanned) or "Not flagged", "Player no longer present in current world")
+            BL.tracked[netid] = nil
         end
     end
 end
+
+function BL.sync(manual)
+    if BL.syncing then return end
+    BL.syncing = true
+    local url = "https://api.github.com/repos/" .. BL.repo .. "/contents/" .. BL.path .. "?ref=" .. BL.branch
+    local headers = {
+        ["Accept"] = "application/vnd.github.raw+json",
+        ["User-Agent"] = "ShiftProxy-BTK",
+    }
+    if BL.token and BL.token ~= "" then
+        headers["Authorization"] = "Bearer " .. BL.token
+    end
+    local ok, resp = pcall(MakeRequest, url, "GET", headers, "", 8000)
+    BL.syncing = false
+    if not ok or type(resp) ~= "table" then
+        addLog("Errors", "GitHub blacklist sync failed (transport error)")
+        if manual then say("`4GitHub blacklist sync failed (transport error).") end
+        return
+    end
+    if resp.status == 200 and type(resp.content) == "string" then
+        BL.remote = BL.parseJson(resp.content)
+        BL.lastSync = clockUTC() .. " UTC"
+        if manual then say("`2Synced blacklist from GitHub (`w" .. BL.count() .. " `2active UIDs).") end
+        pcall(banScan)
+    elseif resp.status == 404 then
+        BL.remote = {}
+        BL.lastSync = clockUTC() .. " UTC"
+        if manual then say("`cNo blacklist.json found in " .. BL.repo .. " yet.") end
+    else
+        addLog("Errors", "GitHub blacklist sync HTTP " .. tostring(resp.status))
+        if manual then say("`4GitHub blacklist sync failed (HTTP " .. tostring(resp.status) .. ").") end
+    end
+end
+
+local function cmdBanUid(args)
+    local uidStr, reason = trim(args):match("^(%d+)%s*(.*)$")
+    local uid = tonumber(uidStr)
+    if not uid or uid <= 0 then
+        say("`4Usage: /btkban <uid> [reason]")
+        return
+    end
+    reason = trim(reason) ~= "" and trim(reason) or "Manual session ban"
+    BL.hidden[uid] = nil
+    BL.runtime[uid] = reason
+    say("`2Added UID `w" .. uid .. " `2to session blacklist: `w" .. reason)
+    BK.logEvent("Session blacklist added UID " .. uid .. " - " .. reason)
+    queueJob(0, banScan)
+end
+
+local function cmdUnbanUid(args)
+    local uid = tonumber(trim(args):match("^(%d+)"))
+    if not uid or uid <= 0 then
+        say("`4Usage: /btkunban <uid>")
+        return
+    end
+    local had = BL.getReason(uid)
+    BL.runtime[uid] = nil
+    BL.remote[uid] = nil
+    BL.static[uid] = nil
+    BL.hidden[uid] = true
+    if had then
+        say("`2Removed UID `w" .. uid .. " `2from active blacklist.")
+        BK.logEvent("Session blacklist removed UID " .. uid)
+    else
+        say("`cUID `w" .. uid .. " `cwas not on the active blacklist.")
+    end
+end
+
+local function cmdListBans()
+    local items = {}
+    local seen = {}
+    for _, tbl in ipairs({ { "Session", BL.runtime }, { "GitHub", BL.remote }, { "Static", BL.static } }) do
+        for uid, reason in pairs(tbl[2]) do
+            if not BL.hidden[uid] and not seen[uid] then
+                seen[uid] = true
+                items[#items + 1] = { uid = uid, src = tbl[1], reason = reason }
+            end
+        end
+    end
+    table.sort(items, function(a, b) return a.uid < b.uid end)
+    if #items == 0 then
+        say("Active blacklist is empty.")
+        return
+    end
+    say("`2Active Blacklist (`w" .. #items .. "`2):")
+    for _, e in ipairs(items) do
+        say("`w- `b" .. e.uid .. " `w[" .. e.src .. "]: `o" .. e.reason)
+    end
+end
+
+registerCommand("btkban",       "/btkban <uid> [reason]",   "World-ban a UID for this session.", cmdBanUid)
+registerCommand("uidban",       "/uidban <uid> [reason]",   "World-ban a UID for this session.", cmdBanUid)
+registerCommand("btkunban",     "/btkunban <uid>",          "Remove a UID from the active blacklist.", cmdUnbanUid)
+registerCommand("uidunban",     "/uidunban <uid>",          "Remove a UID from the active blacklist.", cmdUnbanUid)
+registerCommand("btkbans",      "/btkbans",                 "List all active blacklisted UIDs.", cmdListBans)
+registerCommand("btkblacklist", "/btkblacklist",            "List all active blacklisted UIDs.", cmdListBans)
+registerCommand("uidbans",      "/uidbans",                 "List all active blacklisted UIDs.", cmdListBans)
+registerCommand("btksync",      "/btksync",                 "Sync blacklist from GitHub now.", function() queueJob(0, function() BL.sync(true) end) end)
+registerCommand("uidsync",      "/uidsync",                 "Sync blacklist from GitHub now.", function() queueJob(0, function() BL.sync(true) end) end)
 
 local function onVariant(v)
     if type(v) ~= "table" then return false end
@@ -2177,6 +2350,7 @@ registerHook("OnWorldChanged", "shift_world", function(current) queueJob(0, func
 pcall(BK.onWorld)
 buildUI()
 registerHook("OnUI", "shift_ui", onUI)
+queueJob(500, function() BL.sync(false) end)
 say("`2Ready. `wType `b/menu `wto open the panel.")
 
 while not S.unloaded do
@@ -2200,6 +2374,7 @@ while not S.unloaded do
     pcall(showXYTick)
     pcall(updateUI)
     if now >= (S.nextBanScan or 0) then S.nextBanScan = now + 2000; pcall(banScan) end
+    if now >= (S.nextBlacklistSync or 0) then S.nextBlacklistSync = now + 30000; pcall(BL.sync, false) end
 end
 
 S.btk.ch.active = false
