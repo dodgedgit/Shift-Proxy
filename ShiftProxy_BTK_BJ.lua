@@ -1216,8 +1216,11 @@ local function postWebhook(url, text)
     local body = '{"content":"' .. text .. '","allowed_mentions":{"parse":[]}}'
     local ok, resp = pcall(MakeRequest, url, "POST", { ["Content-Type"] = "application/json" }, body, 8000)
     if not ok or type(resp) ~= "table" or (resp.status ~= 204 and resp.status ~= 200) then
-        addLog("Errors", "Webhook post failed")
+        local why = (not ok) and tostring(resp) or ("HTTP " .. tostring(resp.status) .. " " .. tostring(resp.errorMessage or resp.error or "") .. " " .. tostring(resp.content or ""):sub(1, 120))
+        addLog("Errors", "Webhook post failed: " .. why)
+        return false, why
     end
+    return true
 end
 
 -- #btk-world: live feed of what happens in the world (chandeliers, gems, collects, drops). Lines are buffered and sent as
@@ -1263,7 +1266,25 @@ function BK.trackPlayer(action, pl, status, evidence)
         "Ban status: " .. tostring(status or "Not flagged"),
         "Evidence/event: " .. tostring(evidence or action),
     }
-    postWebhook(BK.hook("track"), table.concat(lines, "\n"))
+    -- buffered: many players joining at once would otherwise burst past Discord's rate limit and be dropped
+    local tr = BK.tr
+    tr.buf[#tr.buf + 1] = table.concat(lines, "\n")
+    if #tr.buf > 100 then table.remove(tr.buf, 1) end
+    if not tr.queued then tr.queued = true; queueJob(2500, BK.trackFlush) end
+end
+BK.tr = { buf = {}, queued = false }
+function BK.trackFlush()
+    local tr = BK.tr
+    tr.queued = false
+    if #tr.buf == 0 then return end
+    local out, len = {}, 0
+    while #tr.buf > 0 and len + #tr.buf[1] + 2 < 1700 do
+        local e = table.remove(tr.buf, 1)
+        out[#out + 1] = e; len = len + #e + 2
+    end
+    if #out == 0 then out[1] = string.sub(table.remove(tr.buf, 1), 1, 1700) end
+    postWebhook(BK.hook("track"), table.concat(out, "\n\n"))
+    if #tr.buf > 0 then tr.queued = true; queueJob(2500, BK.trackFlush) end
 end
 
 -- #btk-logs: one line per script event (seat taken/freed, auto host on/off, bans) -- not round numbers.
@@ -2166,6 +2187,7 @@ local function buildUI()
     ctl("separator", {})
     button("Take bets", "btkbet")
     button("Chandeliers on / off", "btkchand")
+    button("Buy 250 Chandeliers (SHOPY)", "buychand")
     button("Check gems", "btkgems")
     button("Drop prize", "btkdrop")
     button("Reset round", "btkreset")
@@ -2298,6 +2320,100 @@ local function onSendPacketRaw(packet)
     return false
 end
 
+-- ---- Buy Chandeliers: joins SHOPY, walks to the DigiVend (id 9268) at (113,145) and buys 250 Chandeliers (id 340)
+local BUY = { world = "SHOPY", x = 113, y = 145, count = 250, item = CHAND_ID, active = false, gen = 0 }
+
+function BUY.stop(msg)
+    BUY.active, BUY.waiting, BUY.gen = false, false, BUY.gen + 1
+    if msg then notify(msg) end
+end
+
+-- Answers the DigiVend dialog: echoes its hidden embed_data fields back, sets the amount and presses Buy.
+function BUY.onDialog(d)
+    if not BUY.active or not BUY.waiting or type(d) ~= "string" then return false end
+    if not (d:find("vending", 1, true) or d:find("DigiVend", 1, true)) then return false end
+    BUY.waiting = false
+    addLog("General", "DigiVend dialog: " .. d:gsub("\n", " / "))
+    local lines, seen = { "dialog_name|vending" }, {}
+    for k, v in d:gmatch("embed_data|([^|\n]*)|([^\n]*)") do
+        lines[#lines + 1] = k .. "|" .. v .. "|"; seen[k] = true
+    end
+    if not seen.tilex then lines[#lines + 1] = "tilex|" .. BUY.x .. "|" end
+    if not seen.tiley then lines[#lines + 1] = "tiley|" .. BUY.y .. "|" end
+    if not seen.expectitem then lines[#lines + 1] = "expectitem|" .. BUY.item end
+    lines[#lines + 1] = (d:match("add_text_input|([^|\n]*)|") or "buycount") .. "|" .. BUY.count
+    for name in d:gmatch("add_button|([^|\n]*)|") do
+        local n = name:lower()
+        if n:find("buy", 1, true) or n:find("purchase", 1, true) then lines[#lines + 1] = "buttonClicked|" .. name; break end
+    end
+    local body = table.concat(lines, "\n")
+    BUY.state, BUY.at = "verify", Script.GetTime() + 2500
+    queueJob(150, function()
+        addLog("General", "DigiVend reply: " .. body:gsub("\n", " / "))
+        sendDialogReturn(body)
+    end)
+    return true      -- hide the dialog on screen
+end
+
+function BUY.tick(gen)
+    if gen ~= BUY.gen or not BUY.active then return end
+    local now = Script.GetTime()
+    local st = BUY.state
+    if st == "join" then
+        if BK.rawWorld() ~= BUY.world then
+            pcall(SendPacket, 3, "action|join_request\nname|" .. BUY.world .. "\ninvitedWorld|0")
+        end
+        BUY.state, BUY.at, BUY.timeout = "wait_world", now + 1000, now + 25000
+    elseif st == "wait_world" then
+        if BK.rawWorld() == BUY.world and localPlayer() then BUY.state, BUY.at = "walk", now + 1500
+        elseif now > BUY.timeout then return BUY.stop("`4Buy Chandeliers: could not enter " .. BUY.world .. ".") end
+    elseif st == "walk" then
+        local spots = { { BUY.x, BUY.y + 1 }, { BUY.x - 1, BUY.y }, { BUY.x + 1, BUY.y }, { BUY.x, BUY.y - 1 }, { BUY.x, BUY.y } }
+        for _, t in ipairs(spots) do
+            local okc, can = pcall(CheckPath, t[1], t[2])
+            if okc and can then pcall(FindPath, t[1], t[2]); break end
+        end
+        BUY.state, BUY.at, BUY.timeout = "wait_walk", now + 500, now + 12000
+    elseif st == "wait_walk" then
+        local x, y = tilePosAny()
+        if (x and math.abs(x - BUY.x) <= 3 and math.abs(y - BUY.y) <= 3) or now > BUY.timeout then
+            BUY.state, BUY.at, BUY.tries = "punch", now + 300, 0
+        end
+    elseif st == "punch" then
+        BUY.tries = BUY.tries + 1
+        if BUY.tries > 3 then return BUY.stop("`4Buy Chandeliers: the DigiVend did not open. Check the coordinates and that you are in range.") end
+        BUY.waiting = true
+        local me = localPlayer()
+        local px = me and tonumber(me.pos and me.pos.x) or BUY.x * 32
+        local py = me and tonumber(me.pos and me.pos.y) or BUY.y * 32
+        pcall(SendPacketRaw, false, { type = 3, value = 18, px = BUY.x, py = BUY.y, x = px, y = py })
+        BUY.state, BUY.at = "punch", now + 2500          -- retried if no dialog arrives (BUY.onDialog moves on to "verify")
+    elseif st == "verify" then
+        local got = itemCount(BUY.item) - BUY.before
+        if got > 0 then return BUY.stop("`2Bought `w" .. got .. " `2Chandeliers. You now have `w" .. itemCount(BUY.item) .. "`2.") end
+        return BUY.stop("`4Buy Chandeliers: nothing was bought. Check that you have enough locks and that the machine has stock. See the General log for the dialog.")
+    end
+    queueJob(math.max(50, (BUY.at or now) - now), function() BUY.tick(gen) end)
+end
+
+function BUY.start()
+    if BUY.active then return BUY.stop("Buy Chandeliers cancelled.") end
+    if S.btk.auto.on or S.btk.busy or S.btk.ch.active then notify("`4Stop the auto host and chandelier manager first."); return end
+    BUY.active, BUY.waiting, BUY.state, BUY.at = true, false, "join", 0
+    BUY.gen, BUY.before = BUY.gen + 1, itemCount(BUY.item)
+    notify("Buying " .. BUY.count .. " Chandeliers in " .. BUY.world .. "...")
+    local gen = BUY.gen
+    queueJob(0, function() BUY.tick(gen) end)
+end
+
+registerCommand("tracktest", "/tracktest", "Send a test message to the track webhook and show the result.", function()
+    queueJob(0, function()
+        local ok, why = postWebhook(BK.hook("track"), "[TRACK TEST] " .. os.date("%Y-%m-%d %H:%M:%S") .. " from " .. (BK.rawWorld() or "no world"))
+        notify(ok and "`2Track webhook OK: test message sent." or ("`4Track webhook failed: " .. tostring(why)))
+    end)
+end)
+registerCommand("buychand", "/buychand", "Go to SHOPY and buy 250 Chandeliers from the DigiVend at (113,145). Run again to cancel.", function() BUY.start() end)
+
 local function onVariant(v)
     if type(v) ~= "table" then return false end
     local d = v[1]
@@ -2315,6 +2431,7 @@ local function onVariant(v)
         return false
     end
     if v[0] ~= "OnDialogRequest" or type(d) ~= "string" then return false end
+    if BUY.onDialog(d) then return true end
     if S.btk.busy or S.cvBusy or Script.GetTime() < TEL.autoUntil then                                 -- conversions never pop their result dialogs
         for _, frag in ipairs(TEL.RESULT_DIALOGS) do if d:find(frag, 1, true) then return true end end
     end
