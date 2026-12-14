@@ -310,7 +310,8 @@ local BK = {}
 do
     local H = { main = "https://discord.com/api/webhooks/1581565855077236816/0LImmOZnBGuFmXD6pUB8NM9QM7oijNuDDsdLPf1Yf6rCKZaAObkt3pPKrx8Z6eO_J6T4",
                 log  = "https://discord.com/api/webhooks/1581565734935592991/lnx9tLcP2J0sH94WlDJdOIDvVzMTwBMuE1vSLB7Di9xb1BHAlYFFnqPLBc3z8ayxPEra",
-                scam = "https://discord.com/api/webhooks/1581565547231846410/aAzi19NQ87JbDeurI0wSRxouCoW_82XB9BFfL7OdkZFayrmmBVoNF3pRYPQW_UEScuYV" }
+                scam = "https://discord.com/api/webhooks/1581565547231846410/aAzi19NQ87JbDeurI0wSRxouCoW_82XB9BFfL7OdkZFayrmmBVoNF3pRYPQW_UEScuYV",
+                world = "https://discord.com/api/webhooks/1582008889686102077/2Vmmgiv99IyUq8BiMCvE8jB0fapGl96KYNhLHTNbkswtAa6sjb4xkbC6mXkvhAf8O2oC" }
     function BK.hook(which) return H[which] end
 end
 local TEL = { NUM = 53785,            -- phone number WinProxy sends in the telephone dialog_return
@@ -496,7 +497,9 @@ local function chandTick(gen)
                 t.seen, t.fails = true, 0
             elseif now - t.at > 1500 then
                 t.placed = false                                       -- gone: broken by a player, or it never landed
-                if not t.seen then
+                if t.seen then
+                    BK.worldLog(string.format("Chandelier broken at (%d,%d) %d/%d", t.x, t.y, t.n, max))
+                else
                     t.n = math.max(0, t.n - 1)                         -- never appeared: not a used placement
                     t.fails = (t.fails or 0) + 1
                     if t.fails >= 3 then
@@ -521,6 +524,7 @@ local function chandTick(gen)
                 SendPacketRaw(false, { type = 3, value = CHAND_ID, px = t.x, py = t.y, x = t.x * 32, y = t.y * 32 })
                 t.n, t.placed, t.at, t.seen = t.n + 1, true, Script.GetTime(), false
                 notify("Chandelier placed " .. t.n .. "/" .. max)
+                BK.worldLog(string.format("Chandelier placed at (%d,%d) %d/%d", t.x, t.y, t.n, max))
                 return 400
             end,
         }, function() ch.busy = false end)
@@ -798,7 +802,9 @@ end
 function BK.clearGemsSteps(steps, p)             -- stand at the centre first; up to 3 passes, only while gems remain
     for _ = 1, 3 do
         steps[#steps + 1] = function()
-            if BK.gemsAt(p.p1) + BK.gemsAt(p.p2) <= 0 then return 0 end
+            local gl, gr = BK.gemsAt(p.p1), BK.gemsAt(p.p2)
+            if gl + gr <= 0 then return 0 end
+            BK.worldLog(string.format("Gems collected off the break tiles: left %d, right %d", gl, gr))
             BK.pickupGems(p.p1); BK.pickupGems(p.p2)
             return 450
         end
@@ -1077,6 +1083,7 @@ function BK.take()
         b.p1, b.p2, b.total, b.tax, b.prize, b.winner = ctx.v1, ctx.v2, total, tax, total - tax, nil
         OUT.sendRaw("`wBET: `2" .. BK.fmt(ctx.v1) .. " `5each  " .. OUT.name(b.n1) .. "`w VS " .. OUT.name(b.n2) .. "`w")
         notify("Prize " .. BK.fmt(b.prize) .. " (" .. cfg.BTKTaxPct .. "% tax " .. BK.fmt(tax) .. ")")
+        BK.worldLog(string.format("Bets collected: %s %s, %s %s | pot %s, tax %s, prize %s", tostring(b.n1), BK.fmt(ctx.v1), tostring(b.n2), BK.fmt(ctx.v2), BK.fmt(total), BK.fmt(tax), BK.fmt(b.prize)))
         return 0
     end
     BK.clearGemsSteps(steps, p)                         -- start the round with empty break tiles
@@ -1106,6 +1113,7 @@ function BK.check()
     end
     b.winner, b.g1, b.g2 = win, gl, gr
     notify(string.format("%s: Left %d - Right %d => %s", tag, gl, gr, win == "Draw" and "DRAW" or (win .. " wins")))
+    BK.worldLog(string.format("Gems counted: Left %d - Right %d => %s", gl, gr, win == "Draw" and "DRAW" or (win .. " wins")))
     if win ~= "Draw" then
         local nm = win == "Left" and b.n1 or b.n2
         OUT.sendRaw("`2WINNER: " .. ((nm and nm ~= "nil") and OUT.name(nm) or win) .. "`w")
@@ -1144,6 +1152,29 @@ local function postWebhook(url, text)
     if not ok or type(resp) ~= "table" or (resp.status ~= 204 and resp.status ~= 200) then
         addLog("Errors", "Webhook post failed")
     end
+end
+
+-- #btk-world: live feed of what happens in the world (chandeliers, gems, collects, drops). Lines are buffered and sent as
+-- one message every few seconds, so Discord's rate limit is never hit. A failed post just drops that batch.
+BK.wl = { buf = {}, queued = false }
+function BK.worldFlush()
+    local w = BK.wl
+    w.queued = false
+    if #w.buf == 0 then return end
+    local out, len = {}, 0
+    while #w.buf > 0 and len + #w.buf[1] + 1 < 1700 do
+        local line = table.remove(w.buf, 1)
+        out[#out + 1] = line; len = len + #line + 1
+    end
+    if #out == 0 then out[1] = string.sub(table.remove(w.buf, 1), 1, 1700) end
+    postWebhook(BK.hook("world"), table.concat(out, "\n"))
+    if #w.buf > 0 then w.queued = true; queueJob(2500, BK.worldFlush) end
+end
+function BK.worldLog(text)
+    local w = BK.wl
+    w.buf[#w.buf + 1] = "[" .. (cfg.BTKMode == 2 and "BJ" or "BTK") .. "] " .. tostring(text)
+    if #w.buf > 200 then table.remove(w.buf, 1) end
+    if not w.queued then w.queued = true; queueJob(4000, BK.worldFlush) end
 end
 
 -- #btk-logs: one line per script event (seat taken/freed, auto host on/off, bans) -- not round numbers.
@@ -1200,6 +1231,7 @@ function BK.drop()
         BK.run("Drop", steps, function()
             BK.fly(false)
             local r1, r2 = math.max(0, p1v - t1.dropped), math.max(0, p2v - t2.dropped)
+            BK.worldLog(string.format("Bets returned (draw): P1 %s, P2 %s", BK.fmt(t1.dropped), BK.fmt(t2.dropped)))
             if r1 + r2 <= 0 then reset(); b.taxOwed, b.taxDropped = 0, 0; BK.logWebhook(snap, "Draw: bets returned"); notify("Round reset")
             else
                 b.p1, b.p2 = r1, r2                      -- only what is still owed goes out on the next Drop
@@ -1218,6 +1250,7 @@ function BK.drop()
         if tally.dropped < prize then return "stop" end
         paid = true
         notify(winner .. " wins. Dropped " .. BK.fmt(prize))
+        BK.worldLog(string.format("Prize dropped: %s to %s (%s)", BK.fmt(prize), winner, tostring(winner == "Left" and snap.n1 or snap.n2)))
         reset()
         return 0
     end
@@ -1265,9 +1298,11 @@ function BK.drop()
             paid = true; reset()
         end
         if taxT.dropped > 0 then notify("Tax dropped: " .. BK.fmt(taxT.dropped)) end
+        BK.worldLog(string.format("Tax dropped: %s of %s", BK.fmt(taxT.dropped), BK.fmt(tax)))
+        if tax > 0 and #tiles == 0 then notify("`cNo tax tiles are set, so no tax was dropped.") end
         if taxTarget - taxT.dropped > 0 and #tiles > 0 then notify("`cTax tiles had no room for " .. BK.fmt(taxTarget - taxT.dropped) .. ", kept it.") end
         addLog("General", string.format("%s round: %s won %s (tax %s)", cfg.BTKMode == 2 and "BJ" or "BTK", winner, BK.fmt(prize), BK.fmt(tax)))
-        b.taxDropped = taxT.dropped
+        b.taxOwed, b.taxDropped = tax, taxT.dropped          -- owed is the full tax of the round, so a short drop gets flagged
         BK.logWebhook(snap)
         notify("Round reset")
     end)
@@ -1431,6 +1466,7 @@ local function startBreak(who)
             steps[#steps + 1] = function()
                 if itemCount(CHAND_ID) <= 0 then BK.autoStop("`cNo chandeliers left in your inventory. Auto host paused."); return "stop" end
                 SendPacketRaw(false, { type = 3, value = CHAND_ID, px = t.x, py = t.y, x = t.x * 32, y = t.y * 32 })
+                BK.worldLog(string.format("Chandelier placed at (%d,%d) for %s", t.x, t.y, seatName(i)))
                 return 450
             end
         end
@@ -1597,6 +1633,7 @@ function BK.autoTick(now)
             a.breaks[i] = a.breaks[i] + 1
         end
         notify(seatName(1) .. " " .. a.score[1] .. " - " .. seatName(2) .. " " .. a.score[2])
+        BK.worldLog(string.format("Gems out: %s %d (break %d) - %s %d (break %d)", seatName(1), a.score[1], a.breaks[1], seatName(2), a.score[2], a.breaks[2]))
         afterBreak(now)
     elseif a.phase == "dropping" then
         if b.prize == 0 and (b.p1 or 0) == 0 then
