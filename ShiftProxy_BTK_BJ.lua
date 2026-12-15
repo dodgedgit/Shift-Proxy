@@ -728,7 +728,7 @@ function BK.onWorld(name)
     b.ch.busy = false
     BK.fly(false)
     b.p1, b.p2, b.total, b.tax, b.prize, b.winner, b.n1, b.n2 = 0, 0, 0, 0, 0, nil, nil, nil
-    b.waitMag = false
+    b.waitMag, b.m = false, nil
     local raw = BK.worldKey(name) or BK.rawWorld()
     if raw ~= LOCKED_WORLD then
         BK.restore(nil); b.world = nil
@@ -818,9 +818,9 @@ function BK.valueAt(tiles)
 end
 -- Gems scatter when a chandelier breaks and can land a little off the exact tile (or on its edge), so they are matched
 -- against the break tile's area plus a margin of one tile left/right, not only the exact tile. Each gem counts once.
-function BK.onGemArea(tiles, fn)
+function BK.onGemArea(tiles, fn, id)
     for _, o in ipairs(objectsList()) do
-        if o.id == 112 and o.pos then
+        if o.id == (id or 112) and o.pos then
             local px, py = o.pos.x, o.pos.y
             for _, t in ipairs(tiles) do
                 if px >= t.x * 32 - 32 and px < t.x * 32 + 64 and py >= t.y * 32 - 16 and py < t.y * 32 + 48 then fn(o); break end
@@ -869,7 +869,13 @@ function BK.clearGemsSteps(steps, p)             -- stand at the centre first; u
     for _ = 1, 3 do
         steps[#steps + 1] = function()
             local gl, gr = BK.gemsAt(p.p1), BK.gemsAt(p.p2)
-            if gl + gr <= 0 then return 0 end
+            local chands = {}                                    -- BJ: also dropped chandeliers (340) in the break area
+            if cfg.BTKMode == 2 then
+                local function add(o) chands[o.oid] = o end
+                BK.onGemArea(p.p1, add, 340); BK.onGemArea(p.p2, add, 340)
+            end
+            if gl + gr <= 0 and not next(chands) then return 0 end
+            for _, o in pairs(chands) do SendPacketRaw(false, { type = 11, value = o.oid, x = o.pos.x, y = o.pos.y }) end
             BK.worldLog(string.format("Gems collected off the break tiles: left %d, right %d", gl, gr))
             BK.pickupGems(p.p1); BK.pickupGems(p.p2)
             return 450
@@ -939,7 +945,7 @@ function BK.sideNames(refs1, refs2)
         local n = BK.plainName(e.p.name)
         return n ~= "" and n or "nil"
     end
-    return nm(best[1]), nm(best[2])
+    return nm(best[1]), nm(best[2]), best[1].p and best[1].p.netid, best[2].p and best[2].p.netid
 end
 
 function BK.convertSend(src)
@@ -1095,7 +1101,10 @@ function BK.run(name, steps, finally)         -- one round action at a time
             b.busy = false
         end)
     end
-    if b.ch.busy then queueJob(700, go) else go() end    -- let a running chandelier placement finish first
+    local function wait()                                -- let a chandelier placement / conversion finish first
+        if b.ch.busy or S.cvBusy then queueJob(300, wait) else go() end
+    end
+    wait()
 end
 function BK.centerStep() return function() local c = btkPositions().center; if c.x > 0 then return goTo(c.x, c.y) end return 0 end end
 
@@ -1103,6 +1112,7 @@ function BK.take()
     local b, p = S.btk, btkPositions()
     if (b.prize or 0) > 0 then notify("`cA round is already running. Drop the prize first (or Reset round in the panel)."); return end
     if #p.b1 == 0 or #p.b2 == 0 then notify("`cSet the bet tiles for both players first."); return end
+    b.m = nil
     local ctx = { skip = {} }
     local function refs(bets, breaks)
         local r = {}
@@ -1119,7 +1129,7 @@ function BK.take()
     local steps = {
         function()
             if not readBets() then return "stop" end
-            b.n1, b.n2 = BK.sideNames(refs(p.b1, p.p1), refs(p.b2, p.p2))      -- who plays, read before anyone moves
+            b.n1, b.n2, b.id1, b.id2 = BK.sideNames(refs(p.b1, p.p1), refs(p.b2, p.p2))      -- who plays, read before anyone moves
             return 0
         end,
         BK.centerStep(),
@@ -1154,36 +1164,10 @@ function BK.take()
     end
     BK.clearGemsSteps(steps, p)                         -- start the round with empty break tiles
     steps[#steps + 1] = function()                      -- chandeliers go up right after the bets are taken
-        if #p.p1 + #p.p2 > 0 and not S.btk.ch.active and not S.btk.auto.on then chandStart() end
+        if cfg.BTKMode == 1 and #p.p1 + #p.p2 > 0 and not S.btk.ch.active and not S.btk.auto.on then chandStart() end
         return 0
     end
     BK.run("Take bets", steps)
-end
-
-function BK.check()
-    local p, b = btkPositions(), S.btk
-    if (b.prize or 0) <= 0 then notify("`cTake the bets first, no round is running."); return end
-    local gl, gr = BK.gemsAt(p.p1), BK.gemsAt(p.p2)
-    local tag = cfg.BTKMode == 2 and "BJ" or "BTK"
-    local win
-    if tag == "BJ" then
-        if gl <= 21 and gr <= 21 then win = gl > gr and "Left" or (gr > gl and "Right" or "Draw")
-        elseif gl <= 21 then win = "Left"
-        elseif gr <= 21 then win = "Right"
-        else
-            local dl, dr2 = math.abs(gl - 21), math.abs(gr - 21)
-            win = dl < dr2 and "Left" or (dr2 < dl and "Right" or "Draw")
-        end
-    else
-        win = gl > gr and "Left" or (gr > gl and "Right" or "Draw")
-    end
-    b.winner, b.g1, b.g2 = win, gl, gr
-    notify(string.format("%s: Left %d - Right %d => %s", tag, gl, gr, win == "Draw" and "DRAW" or (win .. " wins")))
-    BK.worldLog(string.format("Gems counted: Left %d - Right %d => %s", gl, gr, win == "Draw" and "DRAW" or (win .. " wins")))
-    if win ~= "Draw" then
-        local nm = win == "Left" and b.n1 or b.n2
-        OUT.sendRaw("`2WINNER: " .. ((nm and nm ~= "nil") and OUT.name(nm) or win) .. "`w")
-    end
 end
 
 -- The bet tile furthest out on a side (left = smallest x, right = largest x): you stand outside it to drop onto it.
@@ -1203,6 +1187,7 @@ function BK.resetRound()
     local b = S.btk
     if b.busy then notify("`cWait for the running action to finish first."); return end
     b.p1, b.p2, b.total, b.tax, b.prize, b.winner, b.n1, b.n2 = 0, 0, 0, 0, 0, nil, nil, nil
+    b.m = nil
     notify("Round reset")
 end
 -- Every drop is verified by the backpack. The round state is cleared the moment the prize is out (BEFORE the tax), so a
@@ -1570,6 +1555,19 @@ function BK.autoStop(msg)
     notify(msg or "Auto host stopped")
 end
 
+function BK.autoLabel(i)
+    if cfg.BTKMode ~= 2 then return seatName(i) end
+    local a = S.btk.auto
+    if a.extra then return "P" .. i .. " TIE BREAKER" end
+    local r = a.breaks[i] + 1
+    return "P" .. i .. " R" .. r .. (r == 3 and " (LAST ROUND)" or "")
+end
+-- Wait a moment before the next chandeliers, so players can read the result first.
+function BK.later(who)
+    local a = S.btk.auto
+    a.pending, a.ready, a.nextAt = who, false, Script.GetTime() + 3500
+end
+
 -- Place one chandelier for each player in `who`, then watch those tiles until they are broken.
 local function startBreak(who)
     local a = S.btk.auto
@@ -1592,7 +1590,7 @@ local function startBreak(who)
             if chandTileEmpty(t) then BK.autoStop("`cA chandelier was not seen on its tile. Auto host paused, check it."); return "stop" end
         end
         local names = {}
-        for _, i in ipairs(who) do names[#names + 1] = seatName(i) end
+        for _, i in ipairs(who) do names[#names + 1] = BK.autoLabel(i) end
         notify(table.concat(names, " and ") .. ": break now")
         a.placedAt, a.gemsStable, a.lastGems, a.ready = Script.GetTime(), 0, -1, true
         return 0
@@ -1633,7 +1631,7 @@ local function tiebreak()
     local a = S.btk.auto
     a.extra, a.asking = true, nil
     notify("Tie " .. a.score[1] .. " - " .. a.score[2] .. ". One more chandelier each")
-    startBreak({ 1, 2 })
+    BK.later({ 1, 2 })
 end
 
 -- BJ ranking: not over 21 beats over 21, then closest to 21. nil means tied.
@@ -1667,11 +1665,11 @@ local function afterBreak(now)
     end
     if s1 == s2 then
         if both then
-            if a.breaks[1] < 3 then startBreak({ 1, 2 }) else tiebreak() end
+            if a.breaks[1] < 3 then BK.later({ 1, 2 }) else tiebreak() end
         else
             local i = a.who[1]
-            if a.breaks[i] < 3 then startBreak({ i })          -- has to beat the other score
-            elseif a.breaks[3 - i] < 3 then startBreak({ 3 - i })
+            if a.breaks[i] < 3 then BK.later({ i })          -- has to beat the other score
+            elseif a.breaks[3 - i] < 3 then BK.later({ 3 - i })
             else tiebreak() end
         end
         return
@@ -1681,17 +1679,17 @@ local function afterBreak(now)
     if a.breaks[trail] >= 3 then win(lead); return end
     if (both or a.who[1] == lead) and a.breaks[lead] < 3 then  -- the player ahead chooses
         a.asking, a.answer = lead, nil
-        notify(seatName(lead) .. " (" .. a.score[lead] .. "): stop or go? (" .. cfg.BTKStopWait .. "s)")
+        notify("P" .. lead .. " " .. seatName(lead) .. " (" .. a.score[lead] .. "): say stop or go (" .. cfg.BTKStopWait .. "s)")
         a.nextAt = now + cfg.BTKStopWait * 1000
     else
-        notify(seatName(trail) .. " has to break")
-        startBreak({ trail })
+        notify(BK.autoLabel(trail) .. " has to break")
+        BK.later({ trail })
     end
 end
 
 function BK.autoTick(now)
     local a, b = S.btk.auto, S.btk
-    if not a.on or b.busy or now < a.nextAt then return end
+    if not a.on or b.busy or S.cvBusy or now < a.nextAt then return end
     a.nextAt = now + 1000
     local p = btkPositions()
     if a.phase == "start" then
@@ -1724,19 +1722,28 @@ function BK.autoTick(now)
         end
     elseif a.phase == "taken" then
         if b.prize <= 0 then a.phase, a.nextAt = "bets", now + 4000; return end
+        if not a.pull then
+            b.seats = { { netid = b.id1, name = b.n1 ~= "nil" and b.n1 or "P1" }, { netid = b.id2, name = b.n2 ~= "nil" and b.n2 or "P2" } }
+        end
         b.n1, b.n2 = seatName(1), seatName(2)
         a.score, a.breaks = { 0, 0 }, { 0, 0 }
-        a.asking, a.answer, a.extra = nil, nil, false
+        a.asking, a.answer, a.extra, a.pending = nil, nil, false, nil
         a.phase = "bj"                                           -- same round loop for BTK and BJ
         startBreak({ 1, 2 })
     elseif a.phase == "bj" then
+        if a.pending then
+            local who = a.pending
+            a.pending = nil
+            startBreak(who)
+            return
+        end
         if a.asking then                                          -- answered, or time is up (counts as stop)
             local lead = a.asking
             a.asking = nil
-            if a.answer == "go" then startBreak({ lead })
+            if a.answer == "go" then BK.later({ lead })
             else
-                notify(seatName(lead) .. " stops on " .. a.score[lead] .. ". " .. seatName(3 - lead) .. " has to break")
-                startBreak({ 3 - lead })
+                notify("P" .. lead .. " stops on " .. a.score[lead] .. ". " .. BK.autoLabel(3 - lead) .. " has to break")
+                BK.later({ 3 - lead })
             end
             return
         end
@@ -1748,7 +1755,11 @@ function BK.autoTick(now)
             a.score[i] = BK.gemsAt(tiles)
             a.breaks[i] = a.breaks[i] + 1
         end
-        notify(seatName(1) .. " " .. a.score[1] .. " - " .. seatName(2) .. " " .. a.score[2])
+        if cfg.BTKMode == 2 and not a.extra then
+            notify(string.format("P1 R%d: %d - P2 R%d: %d", a.breaks[1], a.score[1], a.breaks[2], a.score[2]))
+        else
+            notify(seatName(1) .. " " .. a.score[1] .. " - " .. seatName(2) .. " " .. a.score[2])
+        end
         BK.worldLog(string.format("Gems out: %s %d (break %d) - %s %d (break %d)", seatName(1), a.score[1], a.breaks[1], seatName(2), a.score[2], a.breaks[2]))
         afterBreak(now)
     elseif a.phase == "dropping" then
@@ -1756,6 +1767,158 @@ function BK.autoTick(now)
             a.phase = "start"
         else BK.autoStop("`cThe drop did not finish. Auto host paused, check your backpack.") end
     end
+end
+
+-- ---- Manual hosting: turns, gem checks and ties (BJ: 1 tile, up to 3 rounds each)
+function BK.match()
+    local b = S.btk
+    b.m = b.m or { score = { 0, 0 }, rounds = { 0, 0 }, next = { 1, 2 } }
+    return b.m
+end
+function BK.roundLabel(m, i)
+    if m.tie then return "P" .. i .. " TIE BREAKER" end
+    local r = m.rounds[i] + 1
+    return "P" .. i .. " R" .. r .. (r == 3 and " (LAST ROUND)" or "")
+end
+function BK.place(who)
+    local b, m = S.btk, BK.match()
+    if b.busy or m.pending then return end
+    if b.ch.active then chandStop() end
+    if itemCount(CHAND_ID) < #who then notify("`cNot enough chandeliers in your inventory."); return end
+    local steps = { BK.centerStep() }
+    for _, i in ipairs(who) do
+        local t = breakTiles(i)[1]
+        if not t then notify("`cSet the break tile for P" .. i .. " first."); return end
+        steps[#steps + 1] = function()
+            if chandTileEmpty(t) then
+                SendPacketRaw(false, { type = 3, value = CHAND_ID, px = t.x, py = t.y, x = t.x * 32, y = t.y * 32 })
+            end
+            return 600
+        end
+    end
+    steps[#steps + 1] = function()
+        local names = {}
+        for _, i in ipairs(who) do
+            if chandTileEmpty(breakTiles(i)[1]) then
+                notify("`cP" .. i .. " chandelier did not place. Press Chandeliers again."); return "stop"
+            end
+            names[#names + 1] = BK.roundLabel(m, i)
+        end
+        m.pending, m.next = who, nil
+        notify(table.concat(names, " and ") .. ": break now")
+        return 0
+    end
+    BK.run("Chandeliers", steps)
+end
+function BK.manualNext()
+    local b = S.btk
+    if b.auto.on then notify("`cAuto host is running."); return end
+    if (b.prize or 0) <= 0 then notify("`cTake the bets first."); return end
+    if b.winner then notify("`cWe have a winner, drop the prize."); return end
+    local m = BK.match()
+    if m.pending then notify("`cCheck the gems for this round first."); return end
+    if m.ask then BK.place({ m.ask }); return end          -- asked player said go
+    BK.place(m.next or { 1, 2 })
+end
+function BK.stand()
+    local b = S.btk
+    local m = b.m
+    if b.busy or not m or not m.ask then notify("`cNobody is being asked to stop or go."); return end
+    local i = m.ask
+    m.ask, m.next = nil, { 3 - i }
+    notify("P" .. i .. " stops on " .. m.score[i] .. ". " .. BK.roundLabel(m, 3 - i) .. " has to break")
+end
+function BK.winRound(i)
+    local b, m = S.btk, S.btk.m
+    b.winner = i == 1 and "Left" or "Right"
+    m.next, m.ask = nil, nil
+    notify("P" .. i .. " wins " .. m.score[i] .. " vs " .. m.score[3 - i] .. ". Drop the prize")
+    local nm = i == 1 and b.n1 or b.n2
+    OUT.sendRaw("`2WINNER: " .. ((nm and nm ~= "nil") and OUT.name(nm) or ("P" .. i)) .. "`w")
+    BK.worldLog(string.format("Gems counted: P1 %d - P2 %d => P%d wins", m.score[1], m.score[2], i))
+end
+function BK.tieRound()
+    local b, m = S.btk, S.btk.m
+    m.tie, m.next, m.ask = true, { 1, 2 }, nil
+    notify("Draw " .. m.score[1] .. " - " .. m.score[2] .. ". 1 more chandelier each")
+    queueJob(2500, function()
+        if S.btk.m == m and (b.prize or 0) > 0 and not m.pending and not b.winner then BK.place({ 1, 2 }) end
+    end)
+end
+function BK.judge(who)
+    local m = S.btk.m
+    local s1, s2 = m.score[1], m.score[2]
+    if cfg.BTKMode == 1 then
+        if s1 == s2 then BK.tieRound() else BK.winRound(s1 > s2 and 1 or 2) end
+        return
+    end
+    if m.tie or s1 == 21 or s2 == 21 or s1 > 21 or s2 > 21 then
+        local w = closest(s1, s2)
+        if w then BK.winRound(w) else BK.tieRound() end
+        return
+    end
+    local next
+    if s1 == s2 then
+        if #who == 2 then
+            if m.rounds[1] < 3 then next = { 1, 2 } end
+        else
+            local i = who[1]
+            if m.rounds[i] < 3 then next = { i } elseif m.rounds[3 - i] < 3 then next = { 3 - i } end
+        end
+        if not next then BK.tieRound(); return end
+    else
+        local lead = s1 > s2 and 1 or 2
+        local trail = 3 - lead
+        if m.rounds[trail] >= 3 then BK.winRound(lead); return end
+        if (#who == 2 or who[1] == lead) and m.rounds[lead] < 3 then
+            m.ask, m.next = lead, nil
+            notify("P" .. lead .. " (" .. m.score[lead] .. "): stop or go?")
+            return
+        end
+        next = { trail }
+    end
+    m.next = next
+    local names = {}
+    for _, i in ipairs(next) do names[#names + 1] = BK.roundLabel(m, i) end
+    if s1 == s2 and #next == 2 then                       -- draw with rounds left: place both again by itself
+        notify("Draw " .. s1 .. " - " .. s2 .. ". 1 more chandelier each")
+        local b = S.btk
+        queueJob(2500, function()
+            if b.m == m and (b.prize or 0) > 0 and not m.pending and not b.winner then BK.place({ 1, 2 }) end
+        end)
+        return
+    end
+    notify(table.concat(names, " and ") .. " next")
+end
+function BK.check()
+    local b, p = S.btk, btkPositions()
+    if b.auto.on then notify("`cAuto host is running."); return end
+    if b.busy then notify("`cWait for the running action to finish first."); return end
+    if (b.prize or 0) <= 0 then notify("`cTake the bets first, no round is running."); return end
+    if b.winner then notify("`cAlready checked, drop the prize."); return end
+    local m = BK.match()
+    local bj = cfg.BTKMode == 2
+    local who = m.pending
+    if (bj or m.tie) and not who then notify("`cPress Chandeliers first."); return end
+    who = who or { 1, 2 }
+    for _, i in ipairs(who) do
+        for _, t in ipairs(breakTiles(i)) do
+            if not chandTileEmpty(t) then notify("`cWait, P" .. i .. " has not broken yet."); return end
+        end
+    end
+    local s1 = BK.gemsAt(bj and { breakTiles(1)[1] } or p.p1)
+    local s2 = BK.gemsAt(bj and { breakTiles(2)[1] } or p.p2)
+    if s1 + s2 == 0 then notify("`cNo gems out yet."); return end
+    if b.ch.active then chandStop() end
+    m.score = { s1, s2 }
+    if not m.tie then for _, i in ipairs(who) do m.rounds[i] = m.rounds[i] + 1 end end
+    m.pending = nil
+    if bj and not m.tie then
+        notify(string.format("P1 R%d: %d - P2 R%d: %d", m.rounds[1], s1, m.rounds[2], s2))
+    else
+        notify(string.format("P1 %d - P2 %d", s1, s2))
+    end
+    BK.judge(who)
 end
 
 -- ---- Gem Pop: shows the gem count when gems drop off a punched chandelier
@@ -1824,7 +1987,7 @@ local function btkCmds(fn, name, desc)
     registerCommand("btk" .. name, "/btk" .. name, desc, fn)
     registerCommand("bj" .. name,  "/bj" .. name,  desc .. " (BJ alias)", fn)
 end
-btkCmds(function() Config.set("BTKMode", cfg.BTKMode == 1 and 2 or 1); notify("Enabled " .. (cfg.BTKMode == 2 and "BJ" or "BTK") .. " Mode") end, "", "Switch game mode (BTK / BJ).")
+btkCmds(function() if S.btk.auto.on or S.btk.busy then notify("`cStop the auto host first."); return end Config.set("BTKMode", cfg.BTKMode == 1 and 2 or 1); S.btk.m = nil; notify("Enabled " .. (cfg.BTKMode == 2 and "BJ" or "BTK") .. " Mode") end, "", "Switch game mode (BTK / BJ).")
 btkCmds(BK.take,   "bet",    "Take bets and calculate tax.")
 btkCmds(BK.check,  "gems",   "Check gems and announce the winner.")
 btkCmds(BK.drop,  "drop",   "Drop prize and tax, reset the round.")
@@ -1835,7 +1998,8 @@ btkCmds(function() btkClearBreak(2) end, "clearbreak2", "Clear the Break P2 tile
 btkCmds(function() BK.listClear("BTKBet1List", "Bet P1") end, "clearbet1", "Clear the Bet P1 tiles.")
 btkCmds(function() BK.listClear("BTKBet2List", "Bet P2") end, "clearbet2", "Clear the Bet P2 tiles.")
 btkCmds(function() BK.listClear("BTKTaxList", "Tax") end, "cleartax", "Clear the tax tiles.")
-btkCmds(function() if S.btk.ch.active then chandStop("stopped by you.") else chandStart() end end, "chand", "Start or stop the chandelier manager.")
+btkCmds(function() if cfg.BTKMode == 2 or (S.btk.m and S.btk.m.tie) then BK.manualNext() elseif S.btk.ch.active then chandStop("stopped by you.") else chandStart() end end, "chand", "BJ: place for whoever is next. BTK: start or stop chandeliers.")
+btkCmds(function() BK.stand() end, "stand", "BJ: the asked player stops.")
 btkCmds(function() BK.exportWorld() end, "export", "Print this world's layout as a BK.PRESETS line.")
 btkCmds(function() BK.restore(nil); BK.saveWorld(); notify("Layout of " .. tostring(S.btk.world) .. " cleared") end, "clearworld", "Forget this world's BTK layout.")
 btkCmds(function() BK.resetRound() end, "reset", "Forget the current round (bets stay in your backpack, nothing is dropped).")
@@ -1845,8 +2009,6 @@ for cmd, label in pairs({ center = "Host Center", posbet1 = "Bet P1", posbet2 = 
 end
 btkCmds(function() if S.btk.auto.on then BK.autoStop() else BK.autoStart(false) end end, "auto", "AUTO HOST: takes bets, runs the round and drops the prize by itself, round after round -- you still pull players in yourself.")
 btkCmds(function() if S.btk.auto.on then BK.autoStop() else BK.autoStart(true) end end, "autofull", "FULL AUTO HOST: pulls players in, takes bets, runs the round and drops the prize, on its own, round after round.")
-btkCmds(function(a) local n = tonumber(a); if n and n >= 0 and n <= 50 then Config.set("BTKTaxPct", math.floor(n)); notify("BTK tax set to " .. cfg.BTKTaxPct .. "%") else notify("`4Usage: /btktaxpct 0-50") end end, "taxpct", "Set the tax percent taken from the pot (/btktaxpct 5).")
-btkCmds(function(a) local n = tonumber(a); if n and n >= 0 and n <= 100 then Config.set("BTKTaxShare", math.floor(n)); notify("BTK tax drop share set to " .. cfg.BTKTaxShare .. "%") else notify("`4Usage: /btktaxshare 0-100") end end, "taxshare", "Set how much of the tax is dropped on the tax tiles (/btktaxshare 50).")
 registerCommand("blue",  "/blue",  "Convert a Black Gem Lock into Blue Gem Locks.", function() sendDialogReturn("dialog_name|info_box\nbuttonClicked|make_bluegl") end)
 registerCommand("black", "/black", "Convert 100 Blue Gem Locks into a Black Gem Lock.", function() sendDialogReturn("dialog_name|info_box\nbuttonClicked|make_bgl") end)
 
@@ -1877,7 +2039,7 @@ end
 function BK.runCV(silent)
     if S.cvBusy then return end
     local b = S.btk
-    if b.busy or S.cmdBusy or (b.auto and b.auto.on) then
+    if b.busy or S.cmdBusy then
         if not silent then say("`4Wait for the running host action to finish first.") end
         return
     end
@@ -1897,10 +2059,14 @@ function BK.autoCV(text)
     if not (lower:find("world lock", 1, true) or lower:find("diamond lock", 1, true)
         or lower:find("blue gem lock", 1, true) or lower:find("black gem lock", 1, true)) then return end
     if S.cvBusy or S.cvPending then return end
-    local b = S.btk
-    if b.busy or S.cmdBusy or (b.auto and b.auto.on) or Script.GetTime() < (b.quietUntil or 0) then return end
     S.cvPending = true
-    queueJob(400, function() S.cvPending = false; BK.runCV(true) end)   -- let the other Collected lines arrive first
+    local function try()                                  -- wait for the running host action, then convert
+        local b = S.btk
+        if b.busy or S.cmdBusy or S.cvBusy or Script.GetTime() < (b.quietUntil or 0) then queueJob(300, try); return end
+        S.cvPending = false
+        BK.runCV(true)
+    end
+    queueJob(400, try)                                    -- let the other Collected lines arrive first
 end
 registerCommand("cv", "/cv", "Convert your locks upward now.", function() BK.runCV(false) end)
 registerCommand("autocv", "/autocv", "Convert locks automatically when you collect them.", function()
@@ -1919,8 +2085,6 @@ local function numberSetting(name, key, desc)
     end, name, desc .. ".")
 end
 numberSetting("stopwait", "BTKStopWait", "Seconds to say stop / go")
-numberSetting("timeout", "BTKAutoTimeout", "Auto round timeout in seconds")
-numberSetting("phone", "BTKPhone", "Telephone number")
 
 for i = 1, 2 do
     btkCmds(function()
@@ -1945,7 +2109,7 @@ local function showMenu()
         "add_textbox|" .. BK.setupText():gsub("\n", " ") .. "|left|", "add_spacer|small|" }
     for _, e in ipairs({ { "bet", "Take bets" }, { "gems", "Check gems" }, { "drop", "Drop prize" }, { "auto", "Full auto host" },
         { "autofull", "Full Auto Host" },
-        { "chand", "Chandeliers on/off" }, { "", "Switch BTK / BJ" }, { "reset", "Reset round" } }) do
+        { "chand", "Chandeliers" }, { "stand", "Player stops (BJ)" }, { "", "Switch BTK / BJ" }, { "reset", "Reset round" } }) do
         d[#d + 1] = "add_button|btk" .. e[1] .. "|`w" .. e[2] .. "|noflags|0|0|"
     end
     d[#d + 1] = "add_quick_exit|"
@@ -2188,6 +2352,7 @@ local function buildUI()
     button("Take bets", "btkbet")
     button("Chandeliers on / off", "btkchand")
     button("Buy 250 Chandeliers (SHOPY)", "buychand")
+    button("Player stops (BJ)", "btkstand")
     button("Check gems", "btkgems")
     button("Drop prize", "btkdrop")
     button("Reset round", "btkreset")
@@ -2206,10 +2371,8 @@ local function buildUI()
     ctl("separator", {})
     input("Join word", "BTKJoinWord")
     input("Seconds to say stop/go", "BTKStopWait")
-    input("Tax %", "BTKTaxPct")
-    input("Tax share %", "BTKTaxShare")
-    input("Break timeout (s)", "BTKAutoTimeout")
-    input("Telephone number", "BTKPhone")
+    live(function() return "Tax: " .. cfg.BTKTaxPct .. "%   Tax share: " .. cfg.BTKTaxShare .. "%" end)
+    live(function() return "Break timeout: " .. cfg.BTKAutoTimeout .. "s   Telephone: " .. cfg.BTKPhone end)
 end
 
 local function updateUI()
@@ -2493,6 +2656,7 @@ S.btk.ch.active = false
 pcall(UI.Clear)
 for _, h in ipairs(S.hooks) do pcall(Script.Off, h.event, h.name) end
 say("`4Shift BTK unloaded.")
+
 
 
 KillMe()
