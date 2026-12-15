@@ -1592,7 +1592,7 @@ local function startBreak(who)
         local names = {}
         for _, i in ipairs(who) do names[#names + 1] = BK.autoLabel(i) end
         notify(table.concat(names, " and ") .. ": break now")
-        a.placedAt, a.gemsStable, a.lastGems, a.ready = Script.GetTime(), 0, -1, true
+        a.placedAt, a.gemsStable, a.lastGems, a.ready, a.brokeAt = Script.GetTime(), 0, -1, true, nil
         return 0
     end
     a.ready = false
@@ -1603,6 +1603,9 @@ end
 local function breakDone(now)
     local a = S.btk.auto
     if not a.ready then return false end
+    local allGone = true
+    for _, t in ipairs(a.targets) do if not chandTileEmpty(t) then allGone = false end end
+    if allGone then a.brokeAt = a.brokeAt or now else a.brokeAt = nil end
     for _, t in ipairs(a.targets) do
         if not chandTileEmpty(t) then
             if now - a.placedAt > cfg.BTKAutoTimeout * 1000 then BK.autoStop("`cBreak timed out. Auto host paused, finish the round by hand.") end
@@ -1612,7 +1615,12 @@ local function breakDone(now)
     local p = btkPositions()
     local gems = BK.gemsAt(p.p1) + BK.gemsAt(p.p2)
     if gems == a.lastGems then a.gemsStable = a.gemsStable + 1 else a.gemsStable, a.lastGems = 0, gems end
-    return a.gemsStable >= 2
+    if a.gemsStable < 2 then return false end
+    for _, i in ipairs(a.who) do                         -- nothing new yet: the gems may just be late
+        local tiles = cfg.BTKMode == 2 and breakTiles(i) or (i == 1 and p.p1 or p.p2)
+        if BK.gemsAt(tiles) - (a.score[i] or 0) <= 0 and now - a.brokeAt < 6000 then return false end
+    end
+    return true
 end
 
 local function finish(side)          -- "Left" (P1) or "Right" (P2)
@@ -1752,7 +1760,9 @@ function BK.autoTick(now)
         for _, i in ipairs(a.who) do
             local p2 = btkPositions()
             local tiles = cfg.BTKMode == 2 and breakTiles(i) or (i == 1 and p2.p1 or p2.p2)
+            local old = a.score[i]
             a.score[i] = BK.gemsAt(tiles)
+            if a.score[i] - old <= 0 then notify("P" .. i .. ": the chandelier broke but no gems came out") end
             a.breaks[i] = a.breaks[i] + 1
         end
         if cfg.BTKMode == 2 and not a.extra then
@@ -1908,7 +1918,13 @@ function BK.check()
     end
     local s1 = BK.gemsAt(bj and { breakTiles(1)[1] } or p.p1)
     local s2 = BK.gemsAt(bj and { breakTiles(2)[1] } or p.p2)
-    if s1 + s2 == 0 then notify("`cNo gems out yet."); return end
+    local now, zero = Script.GetTime(), false
+    for _, i in ipairs(who) do if (i == 1 and s1 or s2) - m.score[i] <= 0 then zero = true end end
+    if zero then                                             -- broken but nothing new: wait for late gems, then accept 0
+        m.zeroAt = m.zeroAt or now
+        if now - m.zeroAt < 4000 then notify("`cNo new gems yet. Press Check gems again in a few seconds."); return end
+    end
+    m.zeroAt = nil
     if b.ch.active then chandStop() end
     m.score = { s1, s2 }
     if not m.tie then for _, i in ipairs(who) do m.rounds[i] = m.rounds[i] + 1 end end
@@ -2648,15 +2664,5 @@ while not S.unloaded do
     if now >= (S.nextRoomScan or 0) then S.nextRoomScan = now + 1000; pcall(autoDetectRoom, now) end
     pcall(showXYTick)
     pcall(updateUI)
-    if now >= (S.nextBanScan or 0) then S.nextBanScan = now + 2000; pcall(banScan) end
-    if now >= (S.nextBlacklistSync or 0) then S.nextBlacklistSync = now + 65000; pcall(BL.sync, false) end
-end
 
-S.btk.ch.active = false
-pcall(UI.Clear)
-for _, h in ipairs(S.hooks) do pcall(Script.Off, h.event, h.name) end
-say("`4Shift BTK unloaded.")
-
-
-
-KillMe()
+    if now >= (S.nextBanScan or 0) then S.nextBanScan = no
