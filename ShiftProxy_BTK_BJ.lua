@@ -468,6 +468,10 @@ local function chandTileEmpty(t)
  local ok, tile = pcall(GetTile, t.x, t.y)
  return ok and type(tile) == "table" and (tile.fg or 0) == 0
 end
+local function chandBroken(t)            -- broken = the chandelier is no longer on the tile (gems or no gems)
+ local ok, tile = pcall(GetTile, t.x, t.y)
+ return ok and type(tile) == "table" and (tile.fg or 0) ~= CHAND_ID
+end
 local function chandStop(msg)
  local ch = S.btk.ch
  ch.active, ch.busy = false, false
@@ -1434,10 +1438,10 @@ local function breakDone(now)
  local a = S.btk.auto
  if not a.ready then return false end
  local allGone = true
- for _, t in ipairs(a.targets) do if not chandTileEmpty(t) then allGone = false end end
+ for _, t in ipairs(a.targets) do if not chandBroken(t) then allGone = false end end
  if allGone then a.brokeAt = a.brokeAt or now else a.brokeAt = nil end
  for _, t in ipairs(a.targets) do
-  if not chandTileEmpty(t) then
+  if not chandBroken(t) then
    if now - a.placedAt > cfg.BTKAutoTimeout * 1000 then BK.autoStop("`cBreak timed out. Auto host paused, finish the round by hand.") end
    return false
   end
@@ -1732,7 +1736,7 @@ function BK.check()
  who = who or { 1, 2 }
  for _, i in ipairs(who) do
   for _, t in ipairs(breakTiles(i)) do
-   if not chandTileEmpty(t) then notify("`cWait, P" .. i .. " has not broken yet."); return end
+   if not chandBroken(t) then notify("`cWait, P" .. i .. " has not broken yet."); return end
   end
  end
  local s1 = BK.gemsAt(bj and { breakTiles(1)[1] } or p.p1)
@@ -1741,9 +1745,16 @@ function BK.check()
  for _, i in ipairs(who) do if (i == 1 and s1 or s2) - m.score[i] <= 0 then zero = true end end
  if zero then                                             -- broken but nothing new: wait for late gems, then accept 0
   m.zeroAt = m.zeroAt or now
-  if now - m.zeroAt < 4000 then notify("`cNo new gems yet. Press Check gems again in a few seconds."); return end
+  if now - m.zeroAt < 4000 then
+   if not m.zeroQueued then
+    m.zeroQueued = true
+    notify("Broken. Waiting a moment for gems, will count automatically...")
+    queueJob(4200, function() m.zeroQueued = nil; if S.btk.m == m and not S.btk.winner then BK.check() end end)
+   end
+   return
+  end
  end
- m.zeroAt = nil
+ m.zeroAt, m.zeroQueued = nil, nil
  if b.ch.active then chandStop() end
  m.score = { s1, s2 }
  if not m.tie then for _, i in ipairs(who) do m.rounds[i] = m.rounds[i] + 1 end end
